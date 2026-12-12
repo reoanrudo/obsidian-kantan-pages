@@ -319,3 +319,15 @@ export function pageFolderOf(path: string, exists: (path: string) => boolean): s
   if (exists(address)) return address;
   return inside;
 }
+
+/** Filters children by name. An empty query keeps everything. */
+export function filterChildren(children: ChildEntry[], query: string): ChildEntry[] {
+  const text = query.trim().toLowerCase();
+  if (text === "") return children;
+  return children.filter((child) => child.name.toLowerCase().includes(text));
+}
+
+/** The icon to show for a page: a saved emoji, or a fallback by kind. */
+export function iconFor(path: string, icons: Record<string, string>, fallback: string): string {
+  return icons[path] ?? fallback;
+}

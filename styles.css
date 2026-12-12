@@ -155,3 +155,56 @@
   opacity: 0.3;
   cursor: default;
 }
+
+/* Page icon, filter box, and the icon picker. */
+.kantan-pages-page-icon {
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: var(--radius-s);
+}
+
+.kantan-pages-page-icon:hover {
+  background: var(--background-modifier-hover);
+}
+
+.kantan-pages-emoji {
+  width: 15px;
+  text-align: center;
+  font-size: 13px;
+  flex: 0 0 auto;
+}
+
+.kantan-pages-filter {
+  width: 100%;
+  margin-bottom: var(--size-2-3);
+  font-size: var(--font-ui-smaller);
+}
+
+.kantan-pages-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  gap: 4px;
+  margin: var(--size-4-3) 0;
+}
+
+.kantan-pages-icon-choice {
+  font-size: 18px;
+  padding: 4px 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  box-shadow: none;
+}
+
+.kantan-pages-icon-choice:hover {
+  background: var(--background-modifier-hover);
+}
+
+.kantan-pages-icon-choice.is-current {
+  background: var(--background-modifier-active-hover);
+}
+
+.kantan-pages-modal-children h3 {
+  margin-bottom: var(--size-2-2);
+}

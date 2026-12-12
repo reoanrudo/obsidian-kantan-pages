@@ -13,6 +13,8 @@ import {
   pageConversionTarget,
   isPageFile,
   pageAddress,
+  filterChildren,
+  iconFor,
   pageFolderOf,
   pathCandidates,
   siblingPagePath,
@@ -220,6 +222,23 @@ test("a page knows which folder it stands for", () => {
   assert.equal(pageFolderOf("A/B.md", exists), "A/B", "sibling layout");
   assert.equal(pageFolderOf("C/C.md", exists), "C", "inside layout");
   assert.equal(pageFolderOf("A/メモ.md", exists), "A", "a plain note keeps its folder");
+});
+
+test("children can be filtered by name", () => {
+  const rows = [
+    { name: "議事録", path: "A/議事録.md", kind: "note" as const, hasPage: false },
+    { name: "タスク", path: "A/タスク", kind: "folder" as const, hasPage: true },
+  ];
+  assert.equal(filterChildren(rows, "").length, 2);
+  assert.deepEqual(filterChildren(rows, "議").map((row) => row.name), ["議事録"]);
+  assert.deepEqual(filterChildren(rows, "  タ  ").map((row) => row.name), ["タスク"]);
+  assert.deepEqual(filterChildren(rows, "zzz"), []);
+});
+
+test("an icon falls back when none is saved", () => {
+  const icons = { "A/タスク": "📁" };
+  assert.equal(iconFor("A/タスク", icons, "folder"), "📁");
+  assert.equal(iconFor("A/メモ.md", icons, "file-text"), "file-text");
 });
 
 test("the shown address drops the extension", () => {
