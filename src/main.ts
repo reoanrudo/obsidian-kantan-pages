@@ -265,14 +265,12 @@ export default class KantanPagesPlugin extends Plugin {
   }
 
   private async createFolderPage(parentFolder: string, name: string): Promise<void> {
-    const path = normalizePath(childFolderPagePath(parentFolder, name, this.data.pageLayout));
+    const path = normalizePath(childFolderPagePath(parentFolder, name, "inside"));
     const folder = folderOf(path);
     try {
       await this.ensureFolder(folder);
       await this.app.vault.create(path, folderPageTemplate(splitPath(folder).pop() ?? name));
-      // The sibling layout needs the empty folder too, so the pair exists from
-      // the start (and Nested Pages can merge them).
-      if (this.data.pageLayout === "sibling") await this.ensureFolder(pageAddress(path));
+
       const file = this.app.vault.getAbstractFileByPath(path);
       if (file instanceof TFile) await this.app.workspace.getLeaf(false).openFile(file);
       new Notice(`フォルダページを作成しました: ${path}`);
@@ -522,11 +520,8 @@ export default class KantanPagesPlugin extends Plugin {
 }
 
 class KantanPagesSettingTab extends PluginSettingTab {
-  private readonly pages: KantanPagesPlugin;
-
   constructor(app: App, plugin: KantanPagesPlugin) {
     super(app, plugin);
-    this.pages = plugin;
   }
 
   override display(): void {
@@ -535,21 +530,7 @@ class KantanPagesSettingTab extends PluginSettingTab {
     containerEl.createEl("h2", { text: "かんたんページ" });
 
     new Setting(containerEl)
-      .setName("フォルダページの置き場所")
-      .setDesc("フォルダの表紙になるノートを、フォルダの中に置くか、隣に置くか。既存のものは、どちらでも自動で見つけます。")
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption("inside", "フォルダの中（プロジェクトA/プロジェクトA.md）")
-          .addOption("sibling", "フォルダの隣（プロジェクトA.md ＋ プロジェクトA/）")
-          .setValue(this.pages.pageLayout())
-          .onChange(async (value) => {
-            await this.pages.setPageLayout(value === "sibling" ? "sibling" : "inside");
-            new Notice("保存しました。次に作るページから適用されます。");
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("フォルダの隣の方式について")
-      .setDesc("Notion から書き出した vault や Nested Pages プラグインと同じ並びになります。フォルダの中の方式は Folder Notes と同じです。");
+      .setName("表紙の置き場所")
+      .setDesc("フォルダの表紙は、フォルダの中に作ります（プロジェクトA/プロジェクトA.md）。フォルダの隣に表紙がある形は、読み取りだけ対応しています（Notion から書き出した vault など）。");
   }
 }
