@@ -1,0 +1,19 @@
+{
+  "name": "obsidian-kantan-pages",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "かんたんページ: フォルダを「ページ」として扱い、Notion のように子ページを持つ",
+  "scripts": {
+    "build": "npm run typecheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "test": "node --test --test-timeout=20000 --experimental-strip-types \"tests/**/*.test.ts\"",
+    "check": "npm run typecheck && npm test && node esbuild.config.mjs production"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.16.0",
+    "typescript": "^7.0.2"
+  }
+}

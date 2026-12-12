@@ -1,0 +1,145 @@
+/**
+ * Pure helpers for the folder-page model. A "folder page" is a note inside a
+ * folder that carries the folder's name, so the folder itself becomes a page:
+ *   Projects/Projects.md      ← the page for Projects/
+ *   Projects/会議.md          ← a child note
+ *   Projects/設計/設計.md     ← the page for a child folder
+ * No metadata is needed: the relationship is the path itself.
+ */
+
+/** Strips empty and "." segments. */
+export function splitPath(path: string): string[] {
+  return path
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part !== "" && part !== ".");
+}
+
+/** The folder a note sits in ("" for the vault root). */
+export function folderOf(path: string): string {
+  const parts = splitPath(path);
+  parts.pop();
+  return parts.join("/");
+}
+
+/** The file name without the .md extension. */
+export function stemOf(path: string): string {
+  const name = splitPath(path).pop() ?? "";
+  return name.replace(/\.md$/i, "");
+}
+
+/** The note that represents a folder. */
+export function folderPagePath(folder: string): string {
+  const parts = splitPath(folder);
+  const name = parts[parts.length - 1] ?? "";
+  return parts.length === 0 ? "" : `${parts.join("/")}/${name}.md`;
+}
+
+/** True when this path is the page representing its own folder. */
+export function isFolderPage(path: string): boolean {
+  const folder = folderOf(path);
+  if (folder === "") return false;
+  return folderPagePath(folder) === path;
+}
+
+/** A folder path and the note that represents it (null when there is none). */
+export interface Crumb {
+  folder: string;
+  name: string;
+  pagePath: string | null;
+}
+
+/**
+ * The chain of folders above a note, outermost first, skipping the folder the
+ * note itself represents. `exists` tells whether a folder page is present.
+ */
+export function breadcrumbChain(
+  path: string,
+  exists: (path: string) => boolean,
+): Crumb[] {
+  const folder = folderOf(path);
+  if (folder === "") return [];
+  const parts = splitPath(folder);
+  // A folder page represents its own folder, so that folder is not an ancestor
+  // of itself: show the folders above it instead.
+  if (isFolderPage(path)) parts.pop();
+  const crumbs: Crumb[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const current = parts.slice(0, index + 1).join("/");
+    const pagePath = folderPagePath(current);
+    crumbs.push({
+      folder: current,
+      name: parts[index] ?? "",
+      pagePath: exists(pagePath) ? pagePath : null,
+    });
+  }
+  return crumbs;
+}
+
+export interface ChildEntry {
+  /** Display name without .md */
+  name: string;
+  /** Path of the note that should open (the folder page for a folder). */
+  path: string;
+  kind: "note" | "folder";
+  /** True when the folder has its own page. */
+  hasPage: boolean;
+}
+
+export interface VaultEntry {
+  path: string;
+  kind: "file" | "folder";
+}
+
+/**
+ * Immediate children of a folder, folders first. The folder's own page and
+ * hidden paths (dot folders) are skipped. A folder is listed whether or not it
+ * has a page; `hasPage` says whether opening it goes to a note.
+ */
+export function childrenOf(folder: string, entries: VaultEntry[], exists: (path: string) => boolean): ChildEntry[] {
+  const target = splitPath(folder).join("/");
+  const folders: ChildEntry[] = [];
+  const notes: ChildEntry[] = [];
+  for (const entry of entries) {
+    const parent = folderOf(entry.path);
+    if (parent !== target) continue;
+    const name = splitPath(entry.path).pop() ?? "";
+    if (entry.kind === "folder") {
+      if (name.startsWith(".")) continue;
+      const pagePath = folderPagePath(entry.path);
+      const hasPage = exists(pagePath);
+      folders.push({ name, path: hasPage ? pagePath : entry.path, kind: "folder", hasPage });
+      continue;
+    }
+    if (!name.toLowerCase().endsWith(".md")) continue;
+    if (isFolderPage(entry.path)) continue;
+    notes.push({ name: stemOf(entry.path), path: entry.path, kind: "note", hasPage: false });
+  }
+  const byName = (left: ChildEntry, right: ChildEntry) =>
+    left.name.localeCompare(right.name, "ja");
+  return [...folders.sort(byName), ...notes.sort(byName)];
+}
+
+/** Where a new child folder page should live. */
+export function childFolderPagePath(folder: string, name: string): string {
+  const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
+  const safe = trimmed === "" ? "無題" : trimmed;
+  return folder === "" ? `${safe}/${safe}.md` : `${folder}/${safe}/${safe}.md`;
+}
+
+/** Where a new child note should live. */
+export function childNotePath(folder: string, name: string): string {
+  const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
+  const safe = trimmed === "" ? "無題" : trimmed.replace(/\.md$/i, "");
+  return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
+}
+
+/** The body a new folder page starts with. */
+export function folderPageTemplate(_name: string): string {
+  // The note's own name already shows as the title, so no heading here.
+  return `ここに説明を書きます。
+
+\`\`\`kantan-pages
+\`\`\`
+`;
+}
