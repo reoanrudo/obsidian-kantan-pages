@@ -62,3 +62,8 @@
   color: var(--text-faint);
   font-size: var(--font-ui-small);
 }
+
+/* The folder itself represents this note, so it is not listed again inside. */
+.nav-file-title.kantan-pages-self {
+  display: none;
+}

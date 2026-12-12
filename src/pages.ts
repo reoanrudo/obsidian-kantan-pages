@@ -143,3 +143,14 @@ export function folderPageTemplate(_name: string): string {
 \`\`\`
 `;
 }
+
+/** True when the explorer row for this note is the note that represents its folder. */
+export function isSelfPageRow(path: string): boolean {
+  return isFolderPage(path);
+}
+
+/** The note to open when a folder row is clicked, or null when it has no page. */
+export function pageToOpenForFolder(folder: string, exists: (path: string) => boolean): string | null {
+  const page = folderPagePath(folder);
+  return page !== "" && exists(page) ? page : null;
+}

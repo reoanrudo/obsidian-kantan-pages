@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   breadcrumbChain,
+  pageToOpenForFolder,
   childFolderPagePath,
   childNotePath,
   childrenOf,
@@ -98,6 +99,13 @@ test("children of a folder list folders first, then notes", () => {
   const noPage = childrenOf("親", entries, (path) => path === "親/親.md");
   assert.equal(noPage[0]?.hasPage, false);
   assert.equal(noPage[0]?.path, "親/設計");
+});
+
+test("clicking a folder opens its page when it has one", () => {
+  const existing = new Set(["親/親.md"]);
+  assert.equal(pageToOpenForFolder("親", (path) => existing.has(path)), "親/親.md");
+  assert.equal(pageToOpenForFolder("親/子", (path) => existing.has(path)), null);
+  assert.equal(pageToOpenForFolder("", () => true), null);
 });
 
 test("children of the vault root work too", () => {

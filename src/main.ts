@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Plugin, Setting, setIcon, TFile, TFolder, normalizePath } from "obsidian";
+import { App, Modal, Notice, Plugin, Setting, debounce, setIcon, TFile, TFolder, normalizePath } from "obsidian";
 import {
   breadcrumbChain,
   childFolderPagePath,
@@ -7,6 +7,7 @@ import {
   folderOf,
   folderPageTemplate,
   isFolderPage,
+  pageToOpenForFolder,
   splitPath,
 } from "./pages.ts";
 import type { ChildEntry, VaultEntry } from "./pages.ts";
@@ -108,6 +109,52 @@ export default class KantanPagesPlugin extends Plugin {
     });
 
     this.addRibbonIcon("folder-tree", "かんたんページ: フォルダページを作成", () => this.promptFolderPage(""));
+
+    // Make a folder behave like a note: clicking it opens its page, and the
+    // page itself is hidden from inside the folder so it is not listed twice.
+    this.registerDomEvent(document, "click", (event) => this.onExplorerClick(event), true);
+    this.app.workspace.onLayoutReady(() => this.decorateExplorer());
+    const redecorate = debounce(() => this.decorateExplorer(), 250, true);
+    this.registerEvent(this.app.vault.on("create", () => redecorate()));
+    this.registerEvent(this.app.vault.on("delete", () => redecorate()));
+    this.registerEvent(this.app.vault.on("rename", () => redecorate()));
+    this.registerEvent(this.app.workspace.on("layout-change", () => redecorate()));
+    // Folders are expanded lazily, so new rows appear without any vault event.
+    this.app.workspace.onLayoutReady(() => {
+      const container = document.querySelector(".nav-files-container");
+      if (!container) return;
+      const observer = new MutationObserver(() => redecorate());
+      observer.observe(container, { childList: true, subtree: true });
+      this.register(() => observer.disconnect());
+    });
+  }
+
+  /** Opens the folder's own page when the folder row is clicked. */
+  private onExplorerClick(event: MouseEvent): void {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    // The collapse arrow must keep working as a plain folder toggle.
+    if (target.closest(".nav-folder-collapse-indicator, .collapse-icon")) return;
+    const title = target.closest(".nav-folder-title");
+    if (!title) return;
+    const folder = title.getAttribute("data-path");
+    if (!folder) return;
+    const page = pageToOpenForFolder(folder, (path) => this.app.vault.getAbstractFileByPath(path) !== null);
+    if (!page) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void this.openPath(page);
+  }
+
+  /** Marks the row of a folder's own page so CSS can hide it inside the folder. */
+  private decorateExplorer(): void {
+    const rows = document.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
+    for (const row of Array.from(rows)) {
+      const path = row.getAttribute("data-path");
+      if (!path) continue;
+      row.toggleClass("kantan-pages-self", isFolderPage(path));
+    }
   }
 
   private activeFile(): TFile | null {
