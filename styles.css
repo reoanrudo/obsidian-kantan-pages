@@ -124,3 +124,34 @@
 .kantan-pages-address-text:hover {
   color: var(--text-normal);
 }
+
+/* Up/down controls for arranging child pages (Notion's drag, without the drag). */
+.kantan-pages-order {
+  margin-left: auto;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.kantan-pages-child:hover .kantan-pages-order {
+  opacity: 1;
+}
+
+.kantan-pages-order-button {
+  padding: 0 5px;
+  border-radius: var(--radius-s);
+  color: var(--text-faint);
+  cursor: pointer;
+  font-size: var(--font-ui-smaller);
+}
+
+.kantan-pages-order-button:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.kantan-pages-order-button.is-disabled {
+  opacity: 0.3;
+  cursor: default;
+}

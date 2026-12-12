@@ -43,19 +43,54 @@ export function folderPagePath(folder: string): string {
   return parts.length === 0 ? "" : `${parts.join("/")}/${name}.md`;
 }
 
-/** Every file that can represent a folder: Markdown first, then HTML. */
-export function folderPageCandidates(folder: string): string[] {
+/** Where a folder's page lives: inside the folder, or next to it. */
+export type PageLayout = "inside" | "sibling";
+
+/**
+ * Every file that can represent a folder.
+ *
+ * "inside"  is `A/B/B.md` inside the folder — what Folder Notes calls
+ *           Inside-Folder.
+ * "sibling" is `A/B.md` next to `A/B/` — what Notion exports and what
+ *           Nested Pages merges.
+ * Both are accepted everywhere; the order says which one wins.
+ */
+export function folderPageCandidates(folder: string, layout: PageLayout = "inside"): string[] {
   const parts = splitPath(folder);
   const name = parts[parts.length - 1] ?? "";
   if (parts.length === 0) return [];
-  return PAGE_EXTENSIONS.map((extension) => `${parts.join("/")}/${name}${extension}`);
+  const parent = parts.slice(0, -1).join("/");
+  const inside = PAGE_EXTENSIONS.map((extension) => `${parts.join("/")}/${name}${extension}`);
+  const sibling = PAGE_EXTENSIONS.map((extension) =>
+    parent === "" ? `${name}${extension}` : `${parent}/${name}${extension}`,
+  );
+  return layout === "sibling" ? sibling : inside;
+}
+
+/** Both layouts, ordered by preference. */
+export function allFolderPageCandidates(folder: string): string[] {
+  return [...new Set([...folderPageCandidates(folder, "inside"), ...folderPageCandidates(folder, "sibling")])];
+}
+
+/** The sibling page path for a folder (the Notion export layout). */
+export function siblingPagePath(folder: string): string {
+  const parts = splitPath(folder);
+  const name = parts[parts.length - 1] ?? "";
+  if (parts.length === 0) return "";
+  const parent = parts.slice(0, -1).join("/");
+  return parent === "" ? `${name}.md` : `${parent}/${name}.md`;
 }
 
 /** True when this path is the page representing its own folder. */
-export function isFolderPage(path: string): boolean {
+export function isFolderPage(path: string, exists: (path: string) => boolean = () => false): boolean {
   const folder = folderOf(path);
-  if (folder === "") return false;
-  return folderPageCandidates(folder).includes(path);
+  if (folder !== "" && allFolderPageCandidates(folder).includes(path)) return true;
+  // Sibling layout: "A/B.md" is the page of the folder "A/B".
+  const stem = stemOf(path);
+  const parent = folderOf(path);
+  const siblingFolder = parent === "" ? stem : `${parent}/${stem}`;
+  if (siblingFolder === folder) return false;
+  return exists(siblingFolder);
 }
 
 /** A folder path and the note that represents it (null when there is none). */
@@ -82,7 +117,7 @@ export function breadcrumbChain(
   const crumbs: Crumb[] = [];
   for (let index = 0; index < parts.length; index += 1) {
     const current = parts.slice(0, index + 1).join("/");
-    const pagePath = folderPageCandidates(current).find((candidate) => exists(candidate)) ?? null;
+    const pagePath = allFolderPageCandidates(current).find((candidate) => exists(candidate)) ?? null;
     crumbs.push({ folder: current, name: parts[index] ?? "", pagePath });
   }
   return crumbs;
@@ -118,12 +153,13 @@ export function childrenOf(folder: string, entries: VaultEntry[], exists: (path:
     const name = splitPath(entry.path).pop() ?? "";
     if (entry.kind === "folder") {
       if (name.startsWith(".")) continue;
-      const pagePath = folderPageCandidates(entry.path).find((candidate) => exists(candidate)) ?? null;
+      if (folder !== "" && entry.path === folder) continue;
+      const pagePath = allFolderPageCandidates(entry.path).find((candidate) => exists(candidate)) ?? null;
       folders.push({ name, path: pagePath ?? entry.path, kind: "folder", hasPage: pagePath !== null });
       continue;
     }
     if (!isPageFile(entry.path)) continue;
-    if (isFolderPage(entry.path)) continue;
+    if (isFolderPage(entry.path, exists)) continue;
     const isHtml = entry.path.toLowerCase().endsWith(".html");
     notes.push({
       name: stemOf(entry.path),
@@ -138,9 +174,10 @@ export function childrenOf(folder: string, entries: VaultEntry[], exists: (path:
 }
 
 /** Where a new child folder page should live. */
-export function childFolderPagePath(folder: string, name: string): string {
+export function childFolderPagePath(folder: string, name: string, layout: PageLayout = "inside"): string {
   const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
   const safe = trimmed === "" ? "無題" : trimmed;
+  if (layout === "sibling") return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
   return folder === "" ? `${safe}/${safe}.md` : `${folder}/${safe}/${safe}.md`;
 }
 
@@ -177,7 +214,7 @@ export function isSelfPageRow(path: string): boolean {
 
 /** The note to open when a folder row is clicked, or null when it has no page. */
 export function pageToOpenForFolder(folder: string, exists: (path: string) => boolean): string | null {
-  return folderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
+  return allFolderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
 }
 
 /** The folder whose page is the parent of this note, or "" at the top. */
@@ -191,7 +228,7 @@ export function parentFolderOf(path: string): string {
 export function parentPageOf(path: string, exists: (path: string) => boolean): string | null {
   const folder = parentFolderOf(path);
   if (folder === "") return null;
-  return folderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
+  return allFolderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
 }
 
 /**
@@ -224,4 +261,61 @@ export function pathCandidates(input: string): string[] {
 /** The address to show for a page: its vault path without the extension. */
 export function pageAddress(path: string): string {
   return path.replace(/\.(md|html)$/i, "");
+}
+
+/** Where a note should move to become its own folder's page. */
+export function pageConversionTarget(path: string, exists: (path: string) => boolean = () => false): string | null {
+  if (!isPageFile(path) || isFolderPage(path, exists)) return null;
+  const folder = folderOf(path);
+  const stem = stemOf(path);
+  const extension = path.toLowerCase().endsWith(".html") ? ".html" : ".md";
+  const targetFolder = folder === "" ? stem : `${folder}/${stem}`;
+  return `${targetFolder}/${stem}${extension}`;
+}
+
+/**
+ * Applies a saved manual order to a children list. Children without a saved
+ * position keep their alphabetical place after the ones that have one.
+ */
+export function applyOrder(children: ChildEntry[], order: string[]): ChildEntry[] {
+  if (order.length === 0) return children;
+  const rank = new Map<string, number>();
+  order.forEach((path, index) => rank.set(path, index));
+  const known = children.filter((child) => rank.has(child.path));
+  const unknown = children.filter((child) => !rank.has(child.path));
+  known.sort((left, right) => (rank.get(left.path) ?? 0) - (rank.get(right.path) ?? 0));
+  // Folders stay above notes, and each group keeps its own order.
+  const folders = [...known, ...unknown].filter((child) => child.kind === "folder");
+  const rest = [...known, ...unknown].filter((child) => child.kind !== "folder");
+  return [...folders, ...rest];
+}
+
+/** Moves one path inside an order list, returning a new list. */
+export function moveInOrder(order: string[], path: string, delta: number): string[] {
+  const index = order.indexOf(path);
+  if (index < 0) return order;
+  const next = index + delta;
+  if (next < 0 || next >= order.length) return order;
+  const copy = [...order];
+  const [item] = copy.splice(index, 1);
+  if (item === undefined) return order;
+  copy.splice(next, 0, item);
+  return copy;
+}
+
+/** Builds an order list from the current children when none is saved yet. */
+export function orderFromChildren(children: ChildEntry[]): string[] {
+  return children.map((child) => child.path);
+}
+
+/**
+ * The folder a page stands for. A note inside its folder uses that folder; a
+ * note next to a same-name folder uses the folder beside it.
+ */
+export function pageFolderOf(path: string, exists: (path: string) => boolean): string {
+  const inside = folderOf(path);
+  if (inside !== "" && allFolderPageCandidates(inside).includes(path)) return inside;
+  const address = pageAddress(path);
+  if (exists(address)) return address;
+  return inside;
 }

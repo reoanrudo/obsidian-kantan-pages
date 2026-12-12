@@ -5,10 +5,17 @@ import {
   pageToOpenForFolder,
   parentFolderOf,
   parentPageOf,
+  allFolderPageCandidates,
+  applyOrder,
   folderPageCandidates,
+  moveInOrder,
+  orderFromChildren,
+  pageConversionTarget,
   isPageFile,
   pageAddress,
+  pageFolderOf,
   pathCandidates,
+  siblingPagePath,
   noteTemplate,
   childFolderPagePath,
   childNotePath,
@@ -150,7 +157,8 @@ test("a path is the address of a page", () => {
     "プロジェクトA/タスク/タスク.md",
     "プロジェクトA/タスク/タスク/タスク.md",
     "プロジェクトA/タスク/タスク/タスク.html",
-  ]);
+    "プロジェクトA/タスク/タスク/タスク.md",
+  ].filter((value, index, all) => all.indexOf(value) === index));
   assert.deepEqual(pathCandidates("[[メモ]]")[0], "メモ");
   assert.ok(pathCandidates("/メモ/").includes("メモ/メモ.md"));
   assert.ok(pathCandidates("obsidian://kantan-pages?path=A%2FB").includes("A/B/B.md"));
@@ -161,7 +169,14 @@ test("html files can be pages too", () => {
   assert.equal(isPageFile("A/B.md"), true);
   assert.equal(isPageFile("A/B.html"), true);
   assert.equal(isPageFile("A/B.png"), false);
-  assert.deepEqual(folderPageCandidates("A/B"), ["A/B/B.md", "A/B/B.html"]);
+  assert.deepEqual(folderPageCandidates("A/B"), ["A/B/B.md", "A/B/B.html"], "inside (default)");
+  assert.deepEqual(folderPageCandidates("A/B", "sibling"), ["A/B.md", "A/B.html"], "next to the folder");
+  assert.deepEqual(folderPageCandidates("A/B", "inside"), ["A/B/B.md", "A/B/B.html"]);
+  assert.deepEqual(
+    allFolderPageCandidates("A/B"),
+    ["A/B/B.md", "A/B/B.html", "A/B.md", "A/B.html"],
+    "both layouts, inside first",
+  );
   assert.equal(isFolderPage("A/B/B.html"), true);
   assert.equal(isFolderPage("A/B/その他.html"), false);
   // A folder whose page is HTML resolves through the same helpers.
@@ -186,10 +201,72 @@ test("html children are listed with their own kind", () => {
   );
 });
 
+test("the sibling layout is recognised too (Notion export / Nested Pages)", () => {
+  const existing = new Set(["A/B.md", "A/B"]);
+  const exists = (path: string) => existing.has(path);
+  // A note next to a folder of the same name represents that folder.
+  assert.equal(isFolderPage("A/B.md", exists), true);
+  assert.equal(isFolderPage("A/B.md", () => false), false, "no folder, no page");
+  assert.equal(pageToOpenForFolder("A/B", exists), "A/B.md");
+  assert.equal(siblingPagePath("A/B"), "A/B.md");
+  assert.equal(siblingPagePath("A"), "A.md");
+  assert.equal(childFolderPagePath("A", "B", "sibling"), "A/B.md");
+  assert.equal(childFolderPagePath("A", "B", "inside"), "A/B/B.md");
+});
+
+test("a page knows which folder it stands for", () => {
+  const existing = new Set(["A/B.md", "A/B", "C/C.md"]);
+  const exists = (path: string) => existing.has(path);
+  assert.equal(pageFolderOf("A/B.md", exists), "A/B", "sibling layout");
+  assert.equal(pageFolderOf("C/C.md", exists), "C", "inside layout");
+  assert.equal(pageFolderOf("A/メモ.md", exists), "A", "a plain note keeps its folder");
+});
+
 test("the shown address drops the extension", () => {
   assert.equal(pageAddress("プロジェクトA/タスク/タスク.md"), "プロジェクトA/タスク/タスク");
   assert.equal(pageAddress("メモ.md"), "メモ");
   assert.equal(pageAddress("資料.html"), "資料");
+});
+
+test("a note becomes the page of its own folder", () => {
+  assert.equal(pageConversionTarget("メモ.md"), "メモ/メモ.md");
+  assert.equal(pageConversionTarget("A/メモ.md"), "A/メモ/メモ.md");
+  assert.equal(pageConversionTarget("A/資料.html"), "A/資料/資料.html");
+  // Already a page, or not a page file.
+  assert.equal(pageConversionTarget("A/A.md"), null);
+  assert.equal(pageConversionTarget("A/画像.png"), null);
+});
+
+const rows = [
+  { name: "B", path: "F/B.md", kind: "note" as const, hasPage: false },
+  { name: "A", path: "F/A.md", kind: "note" as const, hasPage: false },
+  { name: "Z", path: "F/Z", kind: "folder" as const, hasPage: true },
+];
+
+test("saved order wins over the alphabetical one", () => {
+  const ordered = applyOrder(rows, ["F/B.md", "F/A.md"]);
+  assert.deepEqual(
+    ordered.map((child) => child.name),
+    ["Z", "B", "A"],
+    "folders first, then the saved order",
+  );
+});
+
+test("children without a saved position keep their place after", () => {
+  const ordered = applyOrder(rows, ["F/A.md"]);
+  assert.deepEqual(
+    ordered.map((child) => child.name),
+    ["Z", "A", "B"],
+  );
+});
+
+test("moving inside the order respects the ends", () => {
+  assert.deepEqual(moveInOrder(["a", "b", "c"], "b", -1), ["b", "a", "c"]);
+  assert.deepEqual(moveInOrder(["a", "b", "c"], "b", 1), ["a", "c", "b"]);
+  assert.deepEqual(moveInOrder(["a", "b", "c"], "a", -1), ["a", "b", "c"]);
+  assert.deepEqual(moveInOrder(["a", "b", "c"], "c", 1), ["a", "b", "c"]);
+  assert.deepEqual(moveInOrder(["a", "b"], "x", 1), ["a", "b"]);
+  assert.deepEqual(orderFromChildren(rows), ["F/B.md", "F/A.md", "F/Z"]);
 });
 
 test("children of the vault root work too", () => {
