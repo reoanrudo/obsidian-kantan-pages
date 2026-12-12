@@ -3,6 +3,9 @@ import { test } from "node:test";
 import {
   breadcrumbChain,
   pageToOpenForFolder,
+  parentFolderOf,
+  parentPageOf,
+  noteTemplate,
   childFolderPagePath,
   childNotePath,
   childrenOf,
@@ -37,6 +40,12 @@ test("child paths are sanitised", () => {
   assert.equal(childNotePath("", "メモ"), "メモ.md");
   assert.equal(childFolderPagePath("", "a/b:c"), "abc/abc.md");
   assert.equal(childNotePath("", "   "), "無題.md");
+});
+
+test("a child note also carries the block, so it shows its parent", () => {
+  const text = noteTemplate("メモ");
+  assert.ok(!text.startsWith("# "), "the note name is the title");
+  assert.ok(text.includes("```kantan-pages"));
 });
 
 test("the folder page template carries the block but no title", () => {
@@ -106,6 +115,23 @@ test("clicking a folder opens its page when it has one", () => {
   assert.equal(pageToOpenForFolder("親", (path) => existing.has(path)), "親/親.md");
   assert.equal(pageToOpenForFolder("親/子", (path) => existing.has(path)), null);
   assert.equal(pageToOpenForFolder("", () => true), null);
+});
+
+test("a note's parent page is the page of the folder it sits in", () => {
+  const existing = new Set(["A/A.md", "A/B/B.md"]);
+  const exists = (path: string) => existing.has(path);
+  assert.equal(parentFolderOf("A/B/メモ.md"), "A/B");
+  assert.equal(parentPageOf("A/B/メモ.md", exists), "A/B/B.md");
+  assert.equal(parentPageOf("A/メモ.md", exists), "A/A.md");
+  assert.equal(parentPageOf("メモ.md", exists), null, "top level has no parent");
+});
+
+test("a folder page's parent is one level up", () => {
+  const existing = new Set(["A/A.md", "A/B/B.md"]);
+  const exists = (path: string) => existing.has(path);
+  assert.equal(parentFolderOf("A/B/B.md"), "A");
+  assert.equal(parentPageOf("A/B/B.md", exists), "A/A.md");
+  assert.equal(parentPageOf("A/A.md", exists), null, "a top folder has no parent");
 });
 
 test("children of the vault root work too", () => {

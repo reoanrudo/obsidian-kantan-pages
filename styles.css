@@ -67,3 +67,32 @@
 .nav-file-title.kantan-pages-self {
   display: none;
 }
+
+/* The page this one belongs to, shown above its children. */
+.kantan-pages-parent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--size-4-3);
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+
+.kantan-pages-parent .kantan-pages-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.kantan-pages-parent-label {
+  color: var(--text-faint);
+  margin-right: 2px;
+}
+
+.kantan-pages-parent a {
+  color: var(--text-normal);
+  font-weight: 500;
+}

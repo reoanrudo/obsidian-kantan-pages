@@ -134,6 +134,15 @@ export function childNotePath(folder: string, name: string): string {
   return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
 }
 
+/** The body a new child note starts with, so it shows its parent page too. */
+export function noteTemplate(_name: string): string {
+  return `ここに書きます。
+
+\`\`\`kantan-pages
+\`\`\`
+`;
+}
+
 /** The body a new folder page starts with. */
 export function folderPageTemplate(_name: string): string {
   // The note's own name already shows as the title, so no heading here.
@@ -153,4 +162,19 @@ export function isSelfPageRow(path: string): boolean {
 export function pageToOpenForFolder(folder: string, exists: (path: string) => boolean): string | null {
   const page = folderPagePath(folder);
   return page !== "" && exists(page) ? page : null;
+}
+
+/** The folder whose page is the parent of this note, or "" at the top. */
+export function parentFolderOf(path: string): string {
+  const folder = folderOf(path);
+  // A folder page belongs to its own folder; its parent is one level higher.
+  return isFolderPage(path) ? folderOf(folder) : folder;
+}
+
+/** The page that should be shown as "親ページ", or null when there is none. */
+export function parentPageOf(path: string, exists: (path: string) => boolean): string | null {
+  const folder = parentFolderOf(path);
+  if (folder === "") return null;
+  const page = folderPagePath(folder);
+  return exists(page) ? page : null;
 }

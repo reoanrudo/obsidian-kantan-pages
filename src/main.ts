@@ -7,7 +7,9 @@ import {
   folderOf,
   folderPageTemplate,
   isFolderPage,
+  noteTemplate,
   pageToOpenForFolder,
+  parentPageOf,
   splitPath,
 } from "./pages.ts";
 import type { ChildEntry, VaultEntry } from "./pages.ts";
@@ -204,7 +206,7 @@ export default class KantanPagesPlugin extends Plugin {
     const path = normalizePath(childNotePath(folder, name));
     try {
       await this.ensureFolder(folderOf(path));
-      await this.app.vault.create(path, `# ${name}\n\n`);
+      await this.app.vault.create(path, noteTemplate(name));
       const file = this.app.vault.getAbstractFileByPath(path);
       if (file instanceof TFile) await this.app.workspace.getLeaf(false).openFile(file);
       new Notice(`子ノートを作成しました: ${path}`);
@@ -263,6 +265,28 @@ export default class KantanPagesPlugin extends Plugin {
     const folder = folderOf(path);
     const entries = this.vaultEntries();
     const children = childrenOf(folder, entries, exists);
+
+    const parent = parentPageOf(path, exists);
+    if (parent) {
+      const parentRow = container.createDiv({ cls: "kantan-pages-parent" });
+      setIcon(parentRow.createSpan({ cls: "kantan-pages-icon" }), "corner-left-up");
+      parentRow.createSpan({ cls: "kantan-pages-parent-label", text: "親ページ：" });
+      const name = splitPath(parent).pop()?.replace(/\.md$/i, "") ?? parent;
+      const link = parentRow.createEl("a", { text: name, href: parent });
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        void this.openPath(parent);
+      });
+    }
+
+    // Only a folder page has a container of its own. A plain note shows where it
+    // belongs, without pretending its siblings are its children.
+    if (!isFolderPage(path)) {
+      if (!parent) {
+        container.createDiv({ cls: "kantan-pages-empty", text: "このノートはまだどのページにも入っていません。" });
+      }
+      return;
+    }
 
     container.createDiv({ cls: "kantan-pages-children-title", text: "子ページ" });
     const list = container.createDiv({ cls: "kantan-pages-children" });
