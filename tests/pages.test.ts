@@ -5,6 +5,10 @@ import {
   pageToOpenForFolder,
   parentFolderOf,
   parentPageOf,
+  folderPageCandidates,
+  isPageFile,
+  pageAddress,
+  pathCandidates,
   noteTemplate,
   childFolderPagePath,
   childNotePath,
@@ -132,6 +136,60 @@ test("a folder page's parent is one level up", () => {
   assert.equal(parentFolderOf("A/B/B.md"), "A");
   assert.equal(parentPageOf("A/B/B.md", exists), "A/A.md");
   assert.equal(parentPageOf("A/A.md", exists), null, "a top folder has no parent");
+});
+
+test("a path is the address of a page", () => {
+  assert.deepEqual(pathCandidates("プロジェクトA/タスク"), [
+    "プロジェクトA/タスク",
+    "プロジェクトA/タスク.md",
+    "プロジェクトA/タスク.html",
+    "プロジェクトA/タスク/タスク.md",
+    "プロジェクトA/タスク/タスク.html",
+  ]);
+  assert.deepEqual(pathCandidates("プロジェクトA/タスク/タスク.md"), [
+    "プロジェクトA/タスク/タスク.md",
+    "プロジェクトA/タスク/タスク/タスク.md",
+    "プロジェクトA/タスク/タスク/タスク.html",
+  ]);
+  assert.deepEqual(pathCandidates("[[メモ]]")[0], "メモ");
+  assert.ok(pathCandidates("/メモ/").includes("メモ/メモ.md"));
+  assert.ok(pathCandidates("obsidian://kantan-pages?path=A%2FB").includes("A/B/B.md"));
+  assert.deepEqual(pathCandidates("   "), []);
+});
+
+test("html files can be pages too", () => {
+  assert.equal(isPageFile("A/B.md"), true);
+  assert.equal(isPageFile("A/B.html"), true);
+  assert.equal(isPageFile("A/B.png"), false);
+  assert.deepEqual(folderPageCandidates("A/B"), ["A/B/B.md", "A/B/B.html"]);
+  assert.equal(isFolderPage("A/B/B.html"), true);
+  assert.equal(isFolderPage("A/B/その他.html"), false);
+  // A folder whose page is HTML resolves through the same helpers.
+  const existing = new Set(["A/A.html", "A/B/B.html"]);
+  const exists = (path: string) => existing.has(path);
+  assert.equal(pageToOpenForFolder("A/B", exists), "A/B/B.html");
+  assert.equal(parentPageOf("A/B/メモ.md", exists), "A/B/B.html");
+  assert.equal(parentPageOf("A/B/B.html", exists), "A/A.html");
+});
+
+test("html children are listed with their own kind", () => {
+  const entries = [
+    { path: "A", kind: "folder" as const },
+    { path: "A/A.md", kind: "file" as const },
+    { path: "A/資料.html", kind: "file" as const },
+    { path: "A/画像.png", kind: "file" as const },
+  ];
+  const children = childrenOf("A", entries, (path) => path === "A/A.md");
+  assert.deepEqual(
+    children.map((child) => [child.name, child.kind]),
+    [["資料", "html"]],
+  );
+});
+
+test("the shown address drops the extension", () => {
+  assert.equal(pageAddress("プロジェクトA/タスク/タスク.md"), "プロジェクトA/タスク/タスク");
+  assert.equal(pageAddress("メモ.md"), "メモ");
+  assert.equal(pageAddress("資料.html"), "資料");
 });
 
 test("children of the vault root work too", () => {

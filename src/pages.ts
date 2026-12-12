@@ -22,24 +22,40 @@ export function folderOf(path: string): string {
   return parts.join("/");
 }
 
-/** The file name without the .md extension. */
+/** Extensions that can act as a page. HTML pages render through HTML Docs. */
+export const PAGE_EXTENSIONS = [".md", ".html"];
+
+/** The file name without a page extension. */
 export function stemOf(path: string): string {
   const name = splitPath(path).pop() ?? "";
-  return name.replace(/\.md$/i, "");
+  return name.replace(/\.(md|html)$/i, "");
 }
 
-/** The note that represents a folder. */
+/** True when the file can hold a page. */
+export function isPageFile(path: string): boolean {
+  return PAGE_EXTENSIONS.some((extension) => path.toLowerCase().endsWith(extension));
+}
+
+/** The note that represents a folder, as Markdown (what creation uses). */
 export function folderPagePath(folder: string): string {
   const parts = splitPath(folder);
   const name = parts[parts.length - 1] ?? "";
   return parts.length === 0 ? "" : `${parts.join("/")}/${name}.md`;
 }
 
+/** Every file that can represent a folder: Markdown first, then HTML. */
+export function folderPageCandidates(folder: string): string[] {
+  const parts = splitPath(folder);
+  const name = parts[parts.length - 1] ?? "";
+  if (parts.length === 0) return [];
+  return PAGE_EXTENSIONS.map((extension) => `${parts.join("/")}/${name}${extension}`);
+}
+
 /** True when this path is the page representing its own folder. */
 export function isFolderPage(path: string): boolean {
   const folder = folderOf(path);
   if (folder === "") return false;
-  return folderPagePath(folder) === path;
+  return folderPageCandidates(folder).includes(path);
 }
 
 /** A folder path and the note that represents it (null when there is none). */
@@ -66,22 +82,18 @@ export function breadcrumbChain(
   const crumbs: Crumb[] = [];
   for (let index = 0; index < parts.length; index += 1) {
     const current = parts.slice(0, index + 1).join("/");
-    const pagePath = folderPagePath(current);
-    crumbs.push({
-      folder: current,
-      name: parts[index] ?? "",
-      pagePath: exists(pagePath) ? pagePath : null,
-    });
+    const pagePath = folderPageCandidates(current).find((candidate) => exists(candidate)) ?? null;
+    crumbs.push({ folder: current, name: parts[index] ?? "", pagePath });
   }
   return crumbs;
 }
 
 export interface ChildEntry {
-  /** Display name without .md */
+  /** Display name without the extension */
   name: string;
-  /** Path of the note that should open (the folder page for a folder). */
+  /** Path of the file that should open (the folder page for a folder). */
   path: string;
-  kind: "note" | "folder";
+  kind: "note" | "folder" | "html";
   /** True when the folder has its own page. */
   hasPage: boolean;
 }
@@ -106,14 +118,19 @@ export function childrenOf(folder: string, entries: VaultEntry[], exists: (path:
     const name = splitPath(entry.path).pop() ?? "";
     if (entry.kind === "folder") {
       if (name.startsWith(".")) continue;
-      const pagePath = folderPagePath(entry.path);
-      const hasPage = exists(pagePath);
-      folders.push({ name, path: hasPage ? pagePath : entry.path, kind: "folder", hasPage });
+      const pagePath = folderPageCandidates(entry.path).find((candidate) => exists(candidate)) ?? null;
+      folders.push({ name, path: pagePath ?? entry.path, kind: "folder", hasPage: pagePath !== null });
       continue;
     }
-    if (!name.toLowerCase().endsWith(".md")) continue;
+    if (!isPageFile(entry.path)) continue;
     if (isFolderPage(entry.path)) continue;
-    notes.push({ name: stemOf(entry.path), path: entry.path, kind: "note", hasPage: false });
+    const isHtml = entry.path.toLowerCase().endsWith(".html");
+    notes.push({
+      name: stemOf(entry.path),
+      path: entry.path,
+      kind: isHtml ? "html" : "note",
+      hasPage: false,
+    });
   }
   const byName = (left: ChildEntry, right: ChildEntry) =>
     left.name.localeCompare(right.name, "ja");
@@ -130,7 +147,7 @@ export function childFolderPagePath(folder: string, name: string): string {
 /** Where a new child note should live. */
 export function childNotePath(folder: string, name: string): string {
   const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
-  const safe = trimmed === "" ? "無題" : trimmed.replace(/\.md$/i, "");
+  const safe = trimmed === "" ? "無題" : trimmed.replace(/\.(md|html)$/i, "");
   return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
 }
 
@@ -160,8 +177,7 @@ export function isSelfPageRow(path: string): boolean {
 
 /** The note to open when a folder row is clicked, or null when it has no page. */
 export function pageToOpenForFolder(folder: string, exists: (path: string) => boolean): string | null {
-  const page = folderPagePath(folder);
-  return page !== "" && exists(page) ? page : null;
+  return folderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
 }
 
 /** The folder whose page is the parent of this note, or "" at the top. */
@@ -175,6 +191,37 @@ export function parentFolderOf(path: string): string {
 export function parentPageOf(path: string, exists: (path: string) => boolean): string | null {
   const folder = parentFolderOf(path);
   if (folder === "") return null;
-  const page = folderPagePath(folder);
-  return exists(page) ? page : null;
+  return folderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
+}
+
+/**
+ * Candidates to try when the user types a path. Notion has page URLs; here the
+ * path is the address, so accept it with or without ".md", with a leading
+ * slash, as a folder, or as an obsidian:// or markdown link.
+ */
+export function pathCandidates(input: string): string[] {
+  let text = input.trim();
+  if (text === "") return [];
+  // Accept "[[note]]", "obsidian://kantan-pages?path=...", or a plain path.
+  const wiki = /^\[\[(.+?)\]\]$/.exec(text);
+  if (wiki) text = wiki[1] ?? "";
+  const at = text.indexOf("path=");
+  if (text.startsWith("obsidian://") && at >= 0) {
+    text = decodeURIComponent(text.slice(at + 5).split("&")[0] ?? "");
+  }
+  text = text.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "").trim();
+  if (text === "") return [];
+  const withoutExtension = text.replace(/\.md$/i, "");
+  const candidates = [text];
+  // A folder means its page; a page name means the same-named folder's page.
+  for (const extension of PAGE_EXTENSIONS) {
+    if (!isPageFile(text)) candidates.push(`${text}${extension}`);
+  }
+  candidates.push(...folderPageCandidates(withoutExtension));
+  return [...new Set(candidates.filter((candidate) => candidate !== ""))];
+}
+
+/** The address to show for a page: its vault path without the extension. */
+export function pageAddress(path: string): string {
+  return path.replace(/\.(md|html)$/i, "");
 }

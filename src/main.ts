@@ -8,8 +8,10 @@ import {
   folderPageTemplate,
   isFolderPage,
   noteTemplate,
+  pageAddress,
   pageToOpenForFolder,
   parentPageOf,
+  pathCandidates,
   splitPath,
 } from "./pages.ts";
 import type { ChildEntry, VaultEntry } from "./pages.ts";
@@ -62,6 +64,34 @@ class NameModal extends Modal {
 
 export default class KantanPagesPlugin extends Plugin {
   override async onload(): Promise<void> {
+    this.registerObsidianProtocolHandler("kantan-pages", (params) => {
+      const target = params.path ?? params.page ?? "";
+      void this.openByPath(target);
+    });
+
+    this.addCommand({
+      id: "open-by-path",
+      name: "パスを指定してページを開く",
+      callback: () => {
+        new NameModal(this.app, "パスで開く", "例: プロジェクトA/タスク", (value) => {
+          void this.openByPath(value);
+        }).open();
+      },
+    });
+
+    this.addCommand({
+      id: "copy-path",
+      name: "このページのパスをコピー",
+      checkCallback: (checking) => {
+        const file = this.activeFile();
+        if (!file) return false;
+        if (checking) return true;
+        void navigator.clipboard.writeText(pageAddress(file.path));
+        new Notice(`コピーしました: ${pageAddress(file.path)}`);
+        return true;
+      },
+    });
+
     this.registerMarkdownCodeBlockProcessor(BLOCK_LANGUAGE, (_source, el, ctx) => {
       const path = ctx.sourcePath;
       if (!path) return;
@@ -266,6 +296,17 @@ export default class KantanPagesPlugin extends Plugin {
     const entries = this.vaultEntries();
     const children = childrenOf(folder, entries, exists);
 
+    const addressRow = container.createDiv({ cls: "kantan-pages-address" });
+    setIcon(addressRow.createSpan({ cls: "kantan-pages-icon" }), "link");
+    const address = pageAddress(path);
+    const addressText = addressRow.createEl("code", { text: address, cls: "kantan-pages-address-text" });
+    addressText.title = "クリックでコピー";
+    addressText.addEventListener("click", async (event) => {
+      event.preventDefault();
+      await navigator.clipboard.writeText(address);
+      new Notice(`コピーしました: ${address}`);
+    });
+
     const parent = parentPageOf(path, exists);
     if (parent) {
       const parentRow = container.createDiv({ cls: "kantan-pages-parent" });
@@ -323,6 +364,19 @@ export default class KantanPagesPlugin extends Plugin {
       }
       void this.openPath(child.path);
     });
+  }
+
+  /** Opens the first candidate path that exists. */
+  async openByPath(input: string): Promise<boolean> {
+    for (const candidate of pathCandidates(input)) {
+      const file = this.app.vault.getAbstractFileByPath(candidate);
+      if (file instanceof TFile) {
+        await this.app.workspace.getLeaf(false).openFile(file);
+        return true;
+      }
+    }
+    new Notice(`見つかりません: ${input.trim()}`);
+    return false;
   }
 
   private async openPath(path: string): Promise<void> {

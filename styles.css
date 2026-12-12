@@ -96,3 +96,31 @@
   color: var(--text-normal);
   font-weight: 500;
 }
+
+/* The page address: the path stands in for a Notion URL. */
+.kantan-pages-address {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--size-4-2);
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+
+.kantan-pages-address .kantan-pages-icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.kantan-pages-address-text {
+  cursor: pointer;
+  background: var(--background-secondary);
+  padding: 2px 6px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
+}
+
+.kantan-pages-address-text:hover {
+  color: var(--text-normal);
+}
