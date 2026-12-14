@@ -1,12 +1,27 @@
-import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, debounce, setIcon, TFile, TFolder, normalizePath } from "obsidian";
+import {
+  App,
+  Modal,
+  Notice,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  debounce,
+  setIcon,
+  TAbstractFile,
+  TFile,
+  TFolder,
+  normalizePath,
+} from "obsidian";
 import {
   breadcrumbChain,
   childFolderPagePath,
   childNotePath,
   childrenOf,
+  countUnder,
   folderOf,
   folderPageTemplate,
   isFolderPage,
+  isPageFile,
   noteTemplate,
   filterChildren,
   applyOrder,
@@ -15,10 +30,15 @@ import {
   pageAddress,
   pageConversionTarget,
   pageFolderOf,
+  pagePathForFolder,
+  pageRenamePlan,
+  parentTargetOf,
+  pruneStore,
+  remapStore,
+  type ParentTarget,
   type PageLayout,
   stemOf,
   pageToOpenForFolder,
-  parentPageOf,
   pathCandidates,
   splitPath,
 } from "./pages.ts";
@@ -26,17 +46,33 @@ import type { ChildEntry, VaultEntry } from "./pages.ts";
 
 const BLOCK_LANGUAGE = "kantan-pages";
 
+interface NameModalOptions {
+  /** Pre-filled text. Renaming starts from the current name. */
+  initial?: string;
+  /** Label of the confirming button. */
+  submitLabel?: string;
+}
+
 class NameModal extends Modal {
   private value = "";
   private readonly onSubmit: (name: string) => void;
   private readonly title: string;
   private readonly placeholder: string;
+  private readonly submitLabel: string;
 
-  constructor(app: App, title: string, placeholder: string, onSubmit: (name: string) => void) {
+  constructor(
+    app: App,
+    title: string,
+    placeholder: string,
+    onSubmit: (name: string) => void,
+    options: NameModalOptions = {},
+  ) {
     super(app);
     this.title = title;
     this.placeholder = placeholder;
     this.onSubmit = onSubmit;
+    this.value = options.initial ?? "";
+    this.submitLabel = options.submitLabel ?? "作成";
   }
 
   override onOpen(): void {
@@ -44,6 +80,7 @@ class NameModal extends Modal {
     contentEl.createEl("h2", { text: this.title });
     const input = contentEl.createEl("input", { type: "text" });
     input.placeholder = this.placeholder;
+    input.value = this.value;
     input.style.width = "100%";
     input.addEventListener("input", () => {
       this.value = input.value;
@@ -54,9 +91,13 @@ class NameModal extends Modal {
         this.submit();
       }
     });
-    window.setTimeout(() => input.focus(), 0);
+    // Select the current name so a rename can be typed over straight away.
+    window.setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 0);
     new Setting(contentEl).addButton((button) =>
-      button.setButtonText("作成").setCta().onClick(() => this.submit()),
+      button.setButtonText(this.submitLabel).setCta().onClick(() => this.submit()),
     );
   }
 
@@ -121,7 +162,7 @@ export default class KantanPagesPlugin extends Plugin {
       id: "page-info",
       name: "このページの情報（親子・アイコン）",
       checkCallback: (checking) => {
-        const file = this.activeFile();
+        const file = this.activePageFile();
         if (!file) return false;
         if (checking) return true;
         void this.openPageInfo(file.path);
@@ -133,7 +174,7 @@ export default class KantanPagesPlugin extends Plugin {
       id: "set-icon",
       name: "このページのアイコンを設定",
       checkCallback: (checking) => {
-        const file = this.activeFile();
+        const file = this.activePageFile();
         if (!file) return false;
         if (checking) return true;
         new IconPickerModal(this.app, this.iconOf(file.path) ?? "", async (emoji) => {
@@ -201,6 +242,30 @@ export default class KantanPagesPlugin extends Plugin {
         if (!file) return false;
         if (checking) return true;
         void this.insertBlock(file);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "rename-page",
+      name: "このページの名前を変更（フォルダごと）",
+      checkCallback: (checking) => {
+        const file = this.activePageFile();
+        if (!file || !isFolderPage(file.path, (target) => this.exists(target))) return false;
+        if (checking) return true;
+        this.promptRename(file.path);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "delete-page",
+      name: "このページを削除（フォルダごと）",
+      checkCallback: (checking) => {
+        const file = this.activePageFile();
+        if (!file || !isFolderPage(file.path, (target) => this.exists(target))) return false;
+        if (checking) return true;
+        this.promptDelete(file.path);
         return true;
       },
     });
@@ -305,6 +370,12 @@ export default class KantanPagesPlugin extends Plugin {
     return file && file.extension === "md" ? file : null;
   }
 
+  /** The open file when it can hold a page (Markdown or HTML). */
+  private activePageFile(): TFile | null {
+    const file = this.app.workspace.getActiveFile();
+    return file && isPageFile(file.path) ? file : null;
+  }
+
   private activeFilePath(): string | null {
     return this.activeFile()?.path ?? null;
   }
@@ -383,13 +454,151 @@ export default class KantanPagesPlugin extends Plugin {
     return this.data.order[folder] ?? [];
   }
 
+  /** Asks for a new name; the folder and the page move together. */
+  promptRename(path: string): void {
+    new NameModal(
+      this.app,
+      "ページ名を変更",
+      "例: プロジェクトB",
+      (name) => {
+        void this.renamePage(path, name);
+      },
+      { initial: stemOf(path), submitLabel: "変更" },
+    ).open();
+  }
+
+  async renamePage(path: string, name: string): Promise<boolean> {
+    const plan = pageRenamePlan(path, name, (target) => this.exists(target));
+    if (!plan) {
+      new Notice("名前を変えられるのはフォルダページだけです。");
+      return false;
+    }
+    if (plan.folderFrom === plan.folderTo && plan.pageFrom === plan.pageTo) return true;
+    if (plan.folderFrom !== plan.folderTo && this.exists(plan.folderTo)) {
+      new Notice(`すでにあります: ${plan.folderTo}`);
+      return false;
+    }
+    if (plan.pageFrom !== plan.pageTo && this.exists(plan.pageTo)) {
+      new Notice(`すでにあります: ${plan.pageTo}`);
+      return false;
+    }
+    try {
+      // The folder first, so the page's new home exists when it moves there.
+      if (plan.folderFrom !== plan.folderTo) {
+        const folder = this.app.vault.getAbstractFileByPath(plan.folderFrom);
+        if (!(folder instanceof TFolder)) throw new Error(`フォルダが見つかりません: ${plan.folderFrom}`);
+        await this.app.fileManager.renameFile(folder, plan.folderTo);
+      }
+      const pageMovedWithFolder =
+        plan.pageFrom === plan.folderFrom || plan.pageFrom.startsWith(`${plan.folderFrom}/`);
+      const intermediate = pageMovedWithFolder
+        ? plan.folderTo + plan.pageFrom.slice(plan.folderFrom.length)
+        : plan.pageFrom;
+      if (intermediate !== plan.pageTo) {
+        const page = this.app.vault.getAbstractFileByPath(intermediate);
+        if (!(page instanceof TFile)) throw new Error(`ページが見つかりません: ${intermediate}`);
+        await this.app.fileManager.renameFile(page, plan.pageTo);
+      }
+      // Icons and the saved order are keyed by path, so they move too.
+      const next = remapStore({ order: this.data.order, icons: this.data.icons }, [
+        { from: plan.folderFrom, to: plan.folderTo },
+        { from: plan.pageFrom, to: plan.pageTo },
+      ]);
+      this.data.order = next.order;
+      this.data.icons = next.icons;
+      await this.saveData(this.data);
+      this.refreshBlocks();
+      new Notice(`名前を変更しました: ${pageAddress(plan.pageTo)}`);
+      return true;
+    } catch (error) {
+      new Notice(`変更できませんでした: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /** Asks before taking the folder and everything in it to the trash. */
+  promptDelete(path: string): void {
+    const folder = pageFolderOf(path, (target) => this.exists(target));
+    if (folder === "") return;
+    const scope = countUnder(folder, this.vaultEntries());
+    const pageOutside = folderOf(path) !== folder;
+    new DeletePageModal(this.app, pageAddress(folder), scope, pageOutside, async () => {
+      await this.deletePage(path);
+    }).open();
+  }
+
+  async deletePage(path: string): Promise<boolean> {
+    const folder = pageFolderOf(path, (target) => this.exists(target));
+    if (folder === "") return false;
+    const pageOutside = folderOf(path) !== folder;
+    try {
+      const folderFile = this.app.vault.getAbstractFileByPath(folder);
+      if (folderFile) await this.trash(folderFile);
+      // The sibling layout keeps the page outside its folder, so it goes too.
+      if (pageOutside) {
+        const page = this.app.vault.getAbstractFileByPath(path);
+        if (page) await this.trash(page);
+      }
+      const next = pruneStore({ order: this.data.order, icons: this.data.icons }, [folder, path]);
+      this.data.order = next.order;
+      this.data.icons = next.icons;
+      await this.saveData(this.data);
+      this.refreshBlocks();
+      new Notice(`削除しました（ゴミ箱）: ${pageAddress(folder)}`);
+      return true;
+    } catch (error) {
+      new Notice(`削除できませんでした: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /** Moves a file or folder to the trash, where Obsidian can restore it. */
+  private async trash(file: TAbstractFile): Promise<void> {
+    const manager = this.app.fileManager as {
+      trashFile?: (target: TAbstractFile) => Promise<boolean>;
+    };
+    if (typeof manager.trashFile === "function") {
+      await manager.trashFile(file);
+      return;
+    }
+    await this.app.vault.trash(file, true);
+  }
+
+  /** Creates the page a folder is missing, then opens it. */
+  async createPageForFolder(folder: string): Promise<string | null> {
+    if (folder === "") return null;
+    const target = pagePathForFolder(folder, "inside");
+    if (target === "") return null;
+    if (this.exists(target)) {
+      await this.openPath(target);
+      return target;
+    }
+    try {
+      await this.ensureFolder(folderOf(target));
+      await this.app.vault.create(target, folderPageTemplate(splitPath(folder).pop() ?? ""));
+      const file = this.app.vault.getAbstractFileByPath(target);
+      if (file instanceof TFile) await this.app.workspace.getLeaf(false).openFile(file);
+      new Notice(`ページを作成しました: ${pageAddress(target)}`);
+      return target;
+    } catch (error) {
+      new Notice(`作成できませんでした: ${String(error)}`);
+      return null;
+    }
+  }
+
   private async saveOrder(folder: string, order: string[]): Promise<void> {
     this.data.order[folder] = order;
     await this.saveData(this.data);
   }
 
   /** Moves a child up or down and re-renders the block. */
-  private async moveChild(folder: string, path: string, delta: number, container: HTMLElement): Promise<void> {
+  private async moveChild(
+    folder: string,
+    path: string,
+    delta: number,
+    container: HTMLElement,
+    sourcePath: string,
+  ): Promise<void> {
     const children = childrenOf(folder, this.vaultEntries(), (target) =>
       this.app.vault.getAbstractFileByPath(target) !== null,
     );
@@ -398,8 +607,8 @@ export default class KantanPagesPlugin extends Plugin {
     if (next === current) return;
     await this.saveOrder(folder, next);
     container.empty();
-    const path2 = this.app.workspace.getActiveFile()?.path;
-    if (path2) this.renderBlock(container, path2);
+    // Re-render the block's own note, not whichever note happens to be active.
+    this.renderBlock(container, sourcePath);
   }
 
   private async ensureFolder(folder: string): Promise<void> {
@@ -475,17 +684,39 @@ export default class KantanPagesPlugin extends Plugin {
       new Notice(`コピーしました: ${address}`);
     });
 
-    const parent = parentPageOf(path, exists);
+    // The page menu, in Notion's "…" position: rename and delete live here.
+    const more = addressRow.createSpan({ cls: "kantan-pages-more" });
+    setIcon(more, "more-horizontal");
+    more.title = "ページのメニュー（名前の変更・削除）";
+    more.addEventListener("click", (event) => {
+      event.preventDefault();
+      void this.openPageInfo(path);
+    });
+
+    const parent = parentTargetOf(path, exists);
     if (parent) {
-      const parentRow = container.createDiv({ cls: "kantan-pages-parent" });
+      const parentRow = container.createDiv({
+        cls: parent.pagePath ? "kantan-pages-parent" : "kantan-pages-parent is-missing",
+      });
       setIcon(parentRow.createSpan({ cls: "kantan-pages-icon" }), "corner-left-up");
       parentRow.createSpan({ cls: "kantan-pages-parent-label", text: "親ページ：" });
-      const name = stemOf(parent) || parent;
-      const link = parentRow.createEl("a", { text: name, href: parent });
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        void this.openPath(parent);
-      });
+      const target = parent.pagePath;
+      if (target) {
+        const link = parentRow.createEl("a", { text: parent.name, href: target });
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          void this.openPath(target);
+        });
+      } else {
+        // The folder above has no page yet: offer to make one from here.
+        parentRow.createSpan({ cls: "kantan-pages-parent-missing", text: `${parent.name}（ページなし）` });
+        const create = parentRow.createEl("a", { text: "つくる", cls: "kantan-pages-parent-create" });
+        create.title = `${parent.folder} のページを作る`;
+        create.addEventListener("click", (event) => {
+          event.preventDefault();
+          void this.createPageForFolder(parent.folder);
+        });
+      }
     }
 
     // Only a folder page has a container of its own. A plain note shows where it
@@ -505,7 +736,7 @@ export default class KantanPagesPlugin extends Plugin {
       const shown = filterChildren(children, query);
       shown.forEach((child) => {
         const index = children.indexOf(child);
-        this.renderChild(list, child, folder, container, index, children.length);
+        this.renderChild(list, child, folder, container, path, index, children.length);
       });
       if (shown.length === 0) {
         list.createDiv({
@@ -540,6 +771,7 @@ export default class KantanPagesPlugin extends Plugin {
     child: ChildEntry,
     folder: string,
     container: HTMLElement,
+    sourcePath: string,
     index: number,
     total: number,
   ): void {
@@ -560,13 +792,13 @@ export default class KantanPagesPlugin extends Plugin {
     up.title = "上へ";
     up.addEventListener("click", (event) => {
       event.stopPropagation();
-      void this.moveChild(folder, child.path, -1, container);
+      void this.moveChild(folder, child.path, -1, container, sourcePath);
     });
     const down = controls.createSpan({ cls: "kantan-pages-order-button", text: "↓" });
     down.title = "下へ";
     down.addEventListener("click", (event) => {
       event.stopPropagation();
-      void this.moveChild(folder, child.path, 1, container);
+      void this.moveChild(folder, child.path, 1, container, sourcePath);
     });
     if (index === 0) up.addClass("is-disabled");
     if (index === total - 1) down.addClass("is-disabled");
@@ -583,15 +815,20 @@ export default class KantanPagesPlugin extends Plugin {
 
   /** Opens the first candidate path that exists. */
   /** Parent and children of any page, for the page-info modal. */
-  pageInfo(path: string): { parent: string | null; children: ChildEntry[] } {
+  pageInfo(path: string): { parent: ParentTarget | null; children: ChildEntry[] } {
     const exists = (target: string) => this.exists(target);
     const folder = pageFolderOf(path, exists);
     const children = applyOrder(childrenOf(folder, this.vaultEntries(), exists), this.savedOrder(folder));
-    return { parent: parentPageOf(path, exists), children };
+    return { parent: parentTargetOf(path, exists), children };
+  }
+
+  /** True when the path is a folder's own page, so it can be renamed or deleted. */
+  isPagePath(path: string): boolean {
+    return isFolderPage(path, (target) => this.exists(target));
   }
 
   async openPageInfo(path: string): Promise<void> {
-    new PageInfoModal(this.app, this, path).open();
+    new PageInfoModal(this.app, this, path, this.isPagePath(path)).open();
   }
 
   async openByPath(input: string): Promise<boolean> {
@@ -695,11 +932,13 @@ class IconPickerModal extends Modal {
 class PageInfoModal extends Modal {
   private readonly pages: KantanPagesPlugin;
   private readonly path: string;
+  private readonly canManage: boolean;
 
-  constructor(app: App, plugin: KantanPagesPlugin, path: string) {
+  constructor(app: App, plugin: KantanPagesPlugin, path: string, canManage: boolean) {
     super(app);
     this.pages = plugin;
     this.path = path;
+    this.canManage = canManage;
   }
 
   override onOpen(): void {
@@ -724,14 +963,49 @@ class PageInfoModal extends Modal {
     );
 
     const info = this.pages.pageInfo(this.path);
-    new Setting(contentEl)
-      .setName("親ページ")
-      .setDesc(info.parent ? pageAddress(info.parent) : "（なし）")
-      .addButton((button) =>
-        button.setButtonText("開く").setDisabled(!info.parent).onClick(async () => {
-          if (info.parent) await this.pages.openByPath(info.parent);
+    const parentRow = new Setting(contentEl).setName("親ページ");
+    if (!info.parent) {
+      parentRow.setDesc("（なし・最上位）");
+    } else if (info.parent.pagePath) {
+      const target = info.parent.pagePath;
+      parentRow.setDesc(pageAddress(target));
+      parentRow.addButton((button) =>
+        button.setButtonText("開く").onClick(async () => {
+          await this.pages.openByPath(target);
+          this.close();
         }),
       );
+    } else {
+      const folder = info.parent.folder;
+      parentRow.setDesc(`${info.parent.name}（ページなし）`);
+      parentRow.addButton((button) =>
+        button.setButtonText("つくる").setCta().onClick(async () => {
+          await this.pages.createPageForFolder(folder);
+          this.render();
+        }),
+      );
+    }
+
+    if (this.canManage) {
+      new Setting(contentEl)
+        .setName("名前の変更")
+        .setDesc("フォルダとページを同じ名前に変えます。")
+        .addButton((button) =>
+          button.setButtonText("変更").onClick(() => {
+            this.close();
+            this.pages.promptRename(this.path);
+          }),
+        );
+      new Setting(contentEl)
+        .setName("削除")
+        .setDesc("フォルダの中身ごとゴミ箱へ移します。")
+        .addButton((button) =>
+          button.setButtonText("削除").setWarning().onClick(() => {
+            this.close();
+            this.pages.promptDelete(this.path);
+          }),
+        );
+    }
 
     const children = contentEl.createDiv({ cls: "kantan-pages-modal-children" });
     children.createEl("h3", { text: `子ページ（${info.children.length}）` });
@@ -755,6 +1029,54 @@ class PageInfoModal extends Modal {
   }
 }
 
+class DeletePageModal extends Modal {
+  private readonly label: string;
+  private readonly counts: { notes: number; folders: number };
+  private readonly pageOutside: boolean;
+  private readonly onConfirm: () => Promise<void>;
+
+  constructor(
+    app: App,
+    label: string,
+    counts: { notes: number; folders: number },
+    pageOutside: boolean,
+    onConfirm: () => Promise<void>,
+  ) {
+    super(app);
+    this.label = label;
+    this.counts = counts;
+    this.pageOutside = pageOutside;
+    this.onConfirm = onConfirm;
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    contentEl.createEl("h2", { text: "ページを削除" });
+    contentEl.createEl("p", { text: `${this.label} をフォルダごとゴミ箱へ移します。` });
+    const notes = this.counts.notes + (this.pageOutside ? 1 : 0);
+    const parts: string[] = [];
+    if (this.counts.folders > 0) parts.push(`フォルダ ${this.counts.folders} 件`);
+    if (notes > 0) parts.push(`ノート ${notes} 件`);
+    contentEl.createEl("p", {
+      cls: "kantan-pages-confirm-note",
+      text: parts.length > 0 ? `中の${parts.join("・")}も一緒に移ります。` : "中のファイルはありません。",
+    });
+    contentEl.createEl("p", { cls: "kantan-pages-empty", text: "ゴミ箱からは戻せます。" });
+    new Setting(contentEl)
+      .addButton((button) => button.setButtonText("やめる").onClick(() => this.close()))
+      .addButton((button) =>
+        button.setButtonText("ゴミ箱へ").setWarning().onClick(() => {
+          this.close();
+          void this.onConfirm();
+        }),
+      );
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
 class KantanPagesSettingTab extends PluginSettingTab {
   constructor(app: App, plugin: KantanPagesPlugin) {
     super(app, plugin);
@@ -765,8 +1087,12 @@ class KantanPagesSettingTab extends PluginSettingTab {
     containerEl.empty();
     containerEl.createEl("h2", { text: "かんたんページ" });
 
-    new Setting(containerEl)
-      .setName("表紙の置き場所")
-      .setDesc("フォルダの表紙は、フォルダの中に作ります（プロジェクトA/プロジェクトA.md）。フォルダの隣に表紙がある形は、読み取りだけ対応しています（Notion から書き出した vault など）。");
+    containerEl.createEl("p", {
+      text: "フォルダの表紙は、フォルダの中に作ります（プロジェクトA/プロジェクトA.md）。フォルダの隣に表紙がある形は、読み取りだけ対応しています（Notion から書き出した vault など）。",
+    });
+    containerEl.createEl("p", {
+      cls: "kantan-pages-empty",
+      text: "ページの名前の変更と削除は、ページの「…」メニューかコマンドから行います。フォルダと表紙は一緒に移り、アイコンと並び順もついてきます。",
+    });
   }
 }

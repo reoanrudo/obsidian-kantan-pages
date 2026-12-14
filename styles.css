@@ -205,6 +205,47 @@
   background: var(--background-modifier-active-hover);
 }
 
+.kantan-pages-more {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  padding: 2px 4px;
+  border-radius: var(--radius-s);
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.kantan-pages-more:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.kantan-pages-more .kantan-pages-icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* A parent folder that has no page yet. */
+.kantan-pages-parent.is-missing {
+  background: transparent;
+  border: 1px dashed var(--background-modifier-border);
+}
+
+.kantan-pages-parent-missing {
+  color: var(--text-faint);
+}
+
+.kantan-pages-parent-create {
+  margin-left: 4px;
+  color: var(--text-accent);
+  font-weight: 500;
+}
+
+.kantan-pages-confirm-note {
+  color: var(--text-warning, var(--text-normal));
+  margin: var(--size-4-2) 0;
+}
+
 .kantan-pages-modal-children h3 {
   margin-bottom: var(--size-2-2);
 }

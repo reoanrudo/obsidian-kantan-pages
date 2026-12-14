@@ -22,10 +22,18 @@ import {
   childFolderPagePath,
   childNotePath,
   childrenOf,
+  countUnder,
   folderOf,
   folderPagePath,
   folderPageTemplate,
   isFolderPage,
+  isUnder,
+  pagePathForFolder,
+  pageRenamePlan,
+  parentTargetOf,
+  pruneStore,
+  remapStore,
+  sanitizePageName,
   splitPath,
   stemOf,
 } from "../src/pages.ts";
@@ -298,4 +306,117 @@ test("children of the vault root work too", () => {
     children.map((child) => child.name),
     ["フォルダ", "トップ"],
   );
+});
+
+test("page names are sanitised before they become paths", () => {
+  assert.equal(sanitizePageName("  設計  "), "設計");
+  assert.equal(sanitizePageName("a/b:c"), "abc");
+  assert.equal(sanitizePageName("...メモ"), "メモ");
+  assert.equal(sanitizePageName("   "), "無題");
+  assert.equal(pagePathForFolder("A/B"), "A/B/B.md");
+  assert.equal(pagePathForFolder("A/B", "sibling"), "A/B.md");
+});
+
+test("renaming a page moves the folder and the page together", () => {
+  const exists = (path: string) => path === "A/B" || path === "A/B/B.md";
+  assert.deepEqual(pageRenamePlan("A/B/B.md", "C", exists), {
+    folderFrom: "A/B",
+    folderTo: "A/C",
+    pageFrom: "A/B/B.md",
+    pageTo: "A/C/C.md",
+  });
+  assert.deepEqual(pageRenamePlan("A/B/B.html", "C", exists), {
+    folderFrom: "A/B",
+    folderTo: "A/C",
+    pageFrom: "A/B/B.html",
+    pageTo: "A/C/C.html",
+  });
+  assert.deepEqual(pageRenamePlan("B/B.md", "C", exists), {
+    folderFrom: "B",
+    folderTo: "C",
+    pageFrom: "B/B.md",
+    pageTo: "C/C.md",
+  });
+  // A plain note and a non-page file are not renamed this way.
+  assert.equal(pageRenamePlan("A/B/メモ.md", "C", exists), null);
+  assert.equal(pageRenamePlan("A/B/画像.png", "C", exists), null);
+});
+
+test("the sibling layout is renamed beside its folder", () => {
+  const exists = (path: string) => path === "A/B" || path === "A/B.md";
+  assert.deepEqual(pageRenamePlan("A/B.md", "C", exists), {
+    folderFrom: "A/B",
+    folderTo: "A/C",
+    pageFrom: "A/B.md",
+    pageTo: "A/C.md",
+  });
+});
+
+test("saved paths follow a rename", () => {
+  const store = {
+    order: { "A/B": ["A/B/B.md", "A/B/メモ.md"], Z: ["A/B/B.md"] },
+    icons: { "A/B/B.md": "🎯", "別/メモ.md": "📄" },
+  };
+  const moved = remapStore(store, [{ from: "A/B", to: "A/C" }]);
+  assert.deepEqual(moved.order, { "A/C": ["A/C/B.md", "A/C/メモ.md"], Z: ["A/C/B.md"] });
+  assert.deepEqual(moved.icons, { "A/C/B.md": "🎯", "別/メモ.md": "📄" });
+  // A sibling page is outside the folder, so it moves on its own.
+  const sibling = remapStore(
+    { order: { A: ["A/B.md"] }, icons: { "A/B.md": "🌐" } },
+    [
+      { from: "A/B", to: "A/C" },
+      { from: "A/B.md", to: "A/C.md" },
+    ],
+  );
+  assert.deepEqual(sibling.order, { A: ["A/C.md"] });
+  assert.deepEqual(sibling.icons, { "A/C.md": "🌐" });
+});
+
+test("deleting a page drops only what belonged to it", () => {
+  const store = {
+    order: { "A/B": ["A/B/B.md"], A: ["A/B/B.md", "A/メモ.md"] },
+    icons: { "A/B/B.md": "🎯", "A/メモ.md": "📄" },
+  };
+  const pruned = pruneStore(store, ["A/B"]);
+  assert.deepEqual(pruned.order, { A: ["A/メモ.md"] });
+  assert.deepEqual(pruned.icons, { "A/メモ.md": "📄" });
+  assert.equal(isUnder("A/B/B.md", "A/B"), true);
+  assert.equal(isUnder("A/BC.md", "A/B"), false);
+});
+
+test("a parent is shown even when its folder has no page", () => {
+  const exists = (path: string) => path === "A/A.md" || path === "A/B/B.md";
+  assert.deepEqual(parentTargetOf("A/B/B.md", exists), {
+    folder: "A",
+    name: "A",
+    pagePath: "A/A.md",
+  });
+  assert.deepEqual(parentTargetOf("A/B/メモ.md", exists), {
+    folder: "A/B",
+    name: "B",
+    pagePath: "A/B/B.md",
+  });
+  // The parent folder exists but has no page: the block offers to make one.
+  assert.deepEqual(parentTargetOf("A/未整備/メモ.md", exists), {
+    folder: "A/未整備",
+    name: "未整備",
+    pagePath: null,
+  });
+  assert.equal(parentTargetOf("トップ.md", exists), null);
+});
+
+test("a delete knows how much it takes with it", () => {
+  const entries = [
+    { path: "A", kind: "folder" as const },
+    { path: "A/B", kind: "folder" as const },
+    { path: "A/B/B.md", kind: "file" as const },
+    { path: "A/B/メモ.md", kind: "file" as const },
+    { path: "A/B/孫", kind: "folder" as const },
+    { path: "A/B/孫/孫.md", kind: "file" as const },
+    { path: "A/別.md", kind: "file" as const },
+  ];
+  const count = countUnder("A/B", entries);
+  assert.equal(count.notes, 3);
+  assert.equal(count.folders, 1);
+  assert.deepEqual(countUnder("A/B", []), { notes: 0, folders: 0 });
 });

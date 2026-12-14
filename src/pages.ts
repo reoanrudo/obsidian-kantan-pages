@@ -173,18 +173,22 @@ export function childrenOf(folder: string, entries: VaultEntry[], exists: (path:
   return [...folders.sort(byName), ...notes.sort(byName)];
 }
 
+/** A safe page name: trimmed, no path or file-system characters, never empty. */
+export function sanitizePageName(name: string): string {
+  const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
+  return trimmed === "" ? "無題" : trimmed;
+}
+
 /** Where a new child folder page should live. */
 export function childFolderPagePath(folder: string, name: string, layout: PageLayout = "inside"): string {
-  const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
-  const safe = trimmed === "" ? "無題" : trimmed;
+  const safe = sanitizePageName(name);
   if (layout === "sibling") return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
   return folder === "" ? `${safe}/${safe}.md` : `${folder}/${safe}/${safe}.md`;
 }
 
 /** Where a new child note should live. */
 export function childNotePath(folder: string, name: string): string {
-  const trimmed = name.trim().replace(/[\\/:*?"<>|]/g, "").replace(/^\.+/, "");
-  const safe = trimmed === "" ? "無題" : trimmed.replace(/\.(md|html)$/i, "");
+  const safe = sanitizePageName(name).replace(/\.(md|html)$/i, "");
   return folder === "" ? `${safe}.md` : `${folder}/${safe}.md`;
 }
 
@@ -330,4 +334,118 @@ export function filterChildren(children: ChildEntry[], query: string): ChildEntr
 /** The icon to show for a page: a saved emoji, or a fallback by kind. */
 export function iconFor(path: string, icons: Record<string, string>, fallback: string): string {
   return icons[path] ?? fallback;
+}
+
+/** The page path a folder should get, in the requested layout. */
+export function pagePathForFolder(folder: string, layout: PageLayout = "inside"): string {
+  return folderPageCandidates(folder, layout)[0] ?? "";
+}
+
+/**
+ * Renaming a page moves the folder and the page together, so the two keep the
+ * same name. Returns null when the path is not a page.
+ */
+export interface RenamePlan {
+  folderFrom: string;
+  folderTo: string;
+  pageFrom: string;
+  pageTo: string;
+}
+
+export function pageRenamePlan(
+  path: string,
+  name: string,
+  exists: (path: string) => boolean = () => false,
+): RenamePlan | null {
+  if (!isPageFile(path) || !isFolderPage(path, exists)) return null;
+  const folder = pageFolderOf(path, exists);
+  if (folder === "") return null;
+  const extension = path.toLowerCase().endsWith(".html") ? ".html" : ".md";
+  const safe = sanitizePageName(name);
+  const parent = folderOf(folder);
+  const folderTo = parent === "" ? safe : `${parent}/${safe}`;
+  // Inside layout: the page follows the folder. Sibling layout: it stays beside it.
+  const pageTo =
+    folderOf(path) === folder
+      ? `${folderTo}/${safe}${extension}`
+      : (parent === "" ? safe : `${parent}/${safe}`) + extension;
+  return { folderFrom: folder, folderTo, pageFrom: path, pageTo };
+}
+
+/** True when a stored path points at a folder or anything inside it. */
+export function isUnder(value: string, prefix: string): boolean {
+  if (prefix === "") return false;
+  return value === prefix || value.startsWith(`${prefix}/`);
+}
+
+/** What the plugin remembers between sessions, keyed by path. */
+export interface PageStore {
+  order: Record<string, string[]>;
+  icons: Record<string, string>;
+}
+
+/**
+ * Rewrites every stored path through the given moves. The longest matching
+ * source wins, so a folder move also covers the paths inside it.
+ */
+export function remapStore(store: PageStore, moves: Array<{ from: string; to: string }>): PageStore {
+  const ordered = moves
+    .filter((move) => move.from !== "" && move.from !== move.to)
+    .sort((left, right) => right.from.length - left.from.length);
+  const rewrite = (value: string): string => {
+    for (const move of ordered) {
+      if (value === move.from) return move.to;
+      if (value.startsWith(`${move.from}/`)) return move.to + value.slice(move.from.length);
+    }
+    return value;
+  };
+  const order: Record<string, string[]> = {};
+  for (const [key, list] of Object.entries(store.order)) order[rewrite(key)] = list.map(rewrite);
+  const icons: Record<string, string> = {};
+  for (const [key, value] of Object.entries(store.icons)) icons[rewrite(key)] = value;
+  return { order, icons };
+}
+
+/** Drops every stored path that points at one of the given folders or inside them. */
+export function pruneStore(store: PageStore, prefixes: string[]): PageStore {
+  const gone = (value: string) => prefixes.some((prefix) => isUnder(value, prefix));
+  const order: Record<string, string[]> = {};
+  for (const [key, list] of Object.entries(store.order)) {
+    if (gone(key)) continue;
+    order[key] = list.filter((value) => !gone(value));
+  }
+  const icons: Record<string, string> = {};
+  for (const [key, value] of Object.entries(store.icons)) if (!gone(key)) icons[key] = value;
+  return { order, icons };
+}
+
+/** The folder above a page, and the page that folder should have (if any). */
+export interface ParentTarget {
+  folder: string;
+  name: string;
+  pagePath: string | null;
+}
+
+/**
+ * Where "親ページ" leads, even when that folder has no page yet: the block then
+ * offers to create one instead of saying nothing. Null at the vault root.
+ */
+export function parentTargetOf(path: string, exists: (path: string) => boolean): ParentTarget | null {
+  const folder = parentFolderOf(path);
+  if (folder === "") return null;
+  const parts = splitPath(folder);
+  const pagePath = allFolderPageCandidates(folder).find((candidate) => exists(candidate)) ?? null;
+  return { folder, name: parts[parts.length - 1] ?? folder, pagePath };
+}
+
+/** How much a delete would take with it, for the confirmation dialog. */
+export function countUnder(prefix: string, entries: VaultEntry[]): { notes: number; folders: number } {
+  let notes = 0;
+  let folders = 0;
+  for (const entry of entries) {
+    if (entry.path === prefix || !isUnder(entry.path, prefix)) continue;
+    if (entry.kind === "folder") folders += 1;
+    else notes += 1;
+  }
+  return { notes, folders };
 }
