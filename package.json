@@ -1,6 +1,6 @@
 {
   "name": "obsidian-kantan-pages",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "type": "module",
   "description": "かんたんページ: フォルダを「ページ」として扱い、Notion のように子ページを持つ",

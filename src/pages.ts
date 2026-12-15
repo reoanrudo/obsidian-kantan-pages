@@ -449,3 +449,112 @@ export function countUnder(prefix: string, entries: VaultEntry[]): { notes: numb
   }
   return { notes, folders };
 }
+
+/** The neighbour (up or down) in the same group: folders stay with folders, notes with notes. */
+export function sameGroupNeighbour(children: ChildEntry[], index: number, delta: number): number {
+  const group = children[index]?.kind === "folder";
+  let target = index + delta;
+  while (target >= 0 && target < children.length && (children[target]?.kind === "folder") !== group) {
+    target += delta;
+  }
+  return target >= 0 && target < children.length ? target : -1;
+}
+
+/**
+ * Moves a child up/down inside the list the user actually sees. Returns the
+ * new saved order, or null when it is already at the end of its group.
+ */
+export function moveInChildren(children: ChildEntry[], order: string[], path: string, delta: number): string[] | null {
+  const ordered = applyOrder(children, order.length > 0 ? order : orderFromChildren(children));
+  const index = ordered.findIndex((child) => child.path === path);
+  if (index < 0) return null;
+  const target = sameGroupNeighbour(ordered, index, delta);
+  if (target < 0) return null;
+  const paths = ordered.map((child) => child.path);
+  const first = paths[index];
+  const second = paths[target];
+  if (first === undefined || second === undefined) return null;
+  paths[index] = second;
+  paths[target] = first;
+  return paths;
+}
+
+/** Where a page goes when it moves under another parent folder. */
+export interface MovePlan {
+  folderFrom: string;
+  folderTo: string;
+  pageFrom: string;
+  pageTo: string;
+  /** The folder whose children list currently holds the page. */
+  parentFrom: string;
+  /** The folder it moves into ("" = vault root). */
+  parentTo: string;
+}
+
+export function pageMovePlan(
+  path: string,
+  targetParent: string,
+  exists: (path: string) => boolean = () => false,
+): MovePlan | null {
+  if (!isPageFile(path) || !isFolderPage(path, exists)) return null;
+  const folder = pageFolderOf(path, exists);
+  if (folder === "") return null;
+  const target = splitPath(targetParent).join("/");
+  const parentFrom = folderOf(folder);
+  if (target === parentFrom) return null;
+  // Not into itself or into a folder below itself, and the target must exist.
+  if (target === folder || target.startsWith(folder + "/")) return null;
+  if (target !== "" && !exists(target)) return null;
+  const extension = path.toLowerCase().endsWith(".html") ? ".html" : ".md";
+  const name = splitPath(folder).pop() ?? "";
+  const folderTo = target === "" ? name : target + "/" + name;
+  const inside = folderOf(path) === folder;
+  const pageTo = inside
+    ? folderTo + "/" + name + extension
+    : (target === "" ? name : target + "/" + name) + extension;
+  return { folderFrom: folder, folderTo, pageFrom: path, pageTo, parentFrom, parentTo: target };
+}
+
+/** Another page a page can be moved under (its current parent and itself excluded). */
+export interface MoveTarget {
+  folder: string;
+  pagePath: string;
+}
+
+export function moveTargetPages(
+  path: string,
+  folders: string[],
+  exists: (path: string) => boolean,
+): MoveTarget[] {
+  if (!isFolderPage(path, exists)) return [];
+  const folder = pageFolderOf(path, exists);
+  if (folder === "") return [];
+  const parent = folderOf(folder);
+  const targets: MoveTarget[] = [];
+  for (const raw of folders) {
+    const candidate = splitPath(raw).join("/");
+    if (candidate === "" || candidate === folder || candidate.startsWith(folder + "/")) continue;
+    if (candidate === parent) continue;
+    if (!exists(candidate)) continue;
+    const pagePath = allFolderPageCandidates(candidate).find((candidatePath) => exists(candidatePath));
+    if (!pagePath) continue;
+    targets.push({ folder: candidate, pagePath });
+  }
+  targets.sort((left, right) => left.pagePath.localeCompare(right.pagePath, "ja"));
+  return targets;
+}
+
+/** Drops saved entries whose folders or files are no longer in the vault. */
+export function pruneMissing(store: PageStore, exists: (path: string) => boolean): PageStore {
+  const order: Record<string, string[]> = {};
+  for (const [key, list] of Object.entries(store.order)) {
+    if (key !== "" && !exists(key)) continue;
+    const kept = list.filter((value) => exists(value));
+    if (kept.length > 0) order[key] = kept;
+  }
+  const icons: Record<string, string> = {};
+  for (const [key, value] of Object.entries(store.icons)) {
+    if (exists(key)) icons[key] = value;
+  }
+  return { order, icons };
+}

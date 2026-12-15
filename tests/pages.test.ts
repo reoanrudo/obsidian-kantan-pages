@@ -29,11 +29,16 @@ import {
   isFolderPage,
   isUnder,
   pagePathForFolder,
+  pageMovePlan,
   pageRenamePlan,
+  moveInChildren,
+  moveTargetPages,
   parentTargetOf,
+  pruneMissing,
   pruneStore,
   remapStore,
   sanitizePageName,
+  sameGroupNeighbour,
   splitPath,
   stemOf,
 } from "../src/pages.ts";
@@ -419,4 +424,93 @@ test("a delete knows how much it takes with it", () => {
   assert.equal(count.notes, 3);
   assert.equal(count.folders, 1);
   assert.deepEqual(countUnder("A/B", []), { notes: 0, folders: 0 });
+});
+
+test("moving a child keeps it inside its own group", () => {
+  // The order the block shows: folders first (Z), then notes (B, A).
+  const shown = [
+    { name: "Z", path: "F/Z", kind: "folder" as const, hasPage: true },
+    { name: "B", path: "F/B.md", kind: "note" as const, hasPage: false },
+    { name: "A", path: "F/A.md", kind: "note" as const, hasPage: false },
+  ];
+  assert.equal(sameGroupNeighbour(shown, 0, 1), -1, "the only folder cannot move down past the notes");
+  assert.equal(sameGroupNeighbour(shown, 2, -1), 1, "the last note can move up to the note above it");
+  assert.equal(sameGroupNeighbour(shown, 1, -1), -1, "the first note cannot move above the folder");
+  assert.deepEqual(moveInChildren(shown, [], "F/A.md", -1), ["F/Z", "F/A.md", "F/B.md"]);
+  assert.equal(moveInChildren(shown, [], "F/Z", 1), null);
+  assert.equal(moveInChildren(shown, [], "F/Z", -1), null);
+  // The saved order is what the user saw, so moving works the same after reload.
+  assert.deepEqual(moveInChildren(shown, ["F/B.md", "F/A.md"], "F/A.md", -1), ["F/Z", "F/A.md", "F/B.md"]);
+  assert.equal(moveInChildren(shown, [], "F/unknown.md", 1), null);
+});
+
+test("moving a page brings its folder and page under a new parent", () => {
+  const existing = new Set(["A", "A/Sub", "A/Sub/Sub.md", "A/Sub/Inner", "B", "B/B.md", "Z"]);
+  const exists = (path: string) => existing.has(path);
+  assert.deepEqual(pageMovePlan("A/Sub/Sub.md", "B", exists), {
+    folderFrom: "A/Sub",
+    folderTo: "B/Sub",
+    pageFrom: "A/Sub/Sub.md",
+    pageTo: "B/Sub/Sub.md",
+    parentFrom: "A",
+    parentTo: "B",
+  });
+  // To the top level: the folder loses its parent.
+  assert.deepEqual(pageMovePlan("A/Sub/Sub.md", "", exists), {
+    folderFrom: "A/Sub",
+    folderTo: "Sub",
+    pageFrom: "A/Sub/Sub.md",
+    pageTo: "Sub/Sub.md",
+    parentFrom: "A",
+    parentTo: "",
+  });
+  // HTML pages keep their extension.
+  const html = new Set(["A", "A/H", "A/H/H.html", "B"]);
+  assert.equal(pageMovePlan("A/H/H.html", "B", (path) => html.has(path))?.pageTo, "B/H/H.html");
+  // Not into itself, below itself, under the same parent, or a missing folder.
+  assert.equal(pageMovePlan("A/Sub/Sub.md", "A/Sub", exists), null);
+  assert.equal(pageMovePlan("A/Sub/Sub.md", "A/Sub/Inner", exists), null);
+  assert.equal(pageMovePlan("A/Sub/Sub.md", "A", exists), null);
+  assert.equal(pageMovePlan("A/Sub/Sub.md", "Missing", exists), null);
+  // A plain note is not a page to move.
+  assert.equal(pageMovePlan("A/メモ.md", "B", exists), null);
+});
+
+test("the sibling layout moves its page beside the folder", () => {
+  const existing = new Set(["A", "A/Sub", "A/Sub.md", "B", "B/B.md"]);
+  assert.deepEqual(pageMovePlan("A/Sub.md", "B", (path) => existing.has(path)), {
+    folderFrom: "A/Sub",
+    folderTo: "B/Sub",
+    pageFrom: "A/Sub.md",
+    pageTo: "B/Sub.md",
+    parentFrom: "A",
+    parentTo: "B",
+  });
+});
+
+test("move destinations are other pages, never itself or below it", () => {
+  const existing = new Set([
+    "A", "A/A.md", "A/Sub", "A/Sub/Sub.md", "A/Sub/Inner", "A/Sub/Inner/Inner.md",
+    "B", "B/B.md", "NoPage",
+  ]);
+  const exists = (path: string) => existing.has(path);
+  const targets = moveTargetPages("A/Sub/Sub.md", ["A", "A/Sub", "A/Sub/Inner", "B", "NoPage", "Missing"], exists);
+  assert.deepEqual(targets, [{ folder: "B", pagePath: "B/B.md" }]);
+  assert.deepEqual(moveTargetPages("A/メモ.md", ["B"], exists), []);
+});
+
+test("stale saved paths are cleaned on load", () => {
+  const exists = (path: string) => path === "A" || path === "A/A.md" || path === "A/メモ.md";
+  const store = {
+    order: {
+      A: ["A/A.md", "A/メモ.md", "A/Gone.md"],
+      Gone: ["Gone/x.md"],
+      Empty: ["Empty/y.md"],
+    },
+    icons: { "A/A.md": "🎯", "A/メモ.md": "📄", "Z/none.md": "❌" },
+  };
+  assert.deepEqual(pruneMissing(store, exists), {
+    order: { A: ["A/A.md", "A/メモ.md"] },
+    icons: { "A/A.md": "🎯", "A/メモ.md": "📄" },
+  });
 });

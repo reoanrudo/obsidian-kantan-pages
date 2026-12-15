@@ -25,18 +25,22 @@ import {
   noteTemplate,
   filterChildren,
   applyOrder,
-  moveInOrder,
-  orderFromChildren,
+  moveInChildren,
+  moveTargetPages,
   pageAddress,
   pageConversionTarget,
   pageFolderOf,
   pagePathForFolder,
   pageRenamePlan,
+  pageMovePlan,
   parentTargetOf,
+  pruneMissing,
   pruneStore,
   remapStore,
+  sameGroupNeighbour,
   type ParentTarget,
   type PageLayout,
+  type Crumb,
   stemOf,
   pageToOpenForFolder,
   pathCandidates,
@@ -120,6 +124,27 @@ interface PagesData {
   icons: Record<string, string>;
 }
 
+/** Everything one page block shows, plus a signature for change detection. */
+interface BlockModel {
+  path: string;
+  crumbs: Crumb[];
+  isPage: boolean;
+  folder: string;
+  address: string;
+  parent: ParentTarget | null;
+  children: ChildEntry[];
+  icon: string | null;
+  signature: string;
+}
+
+/** A page the move dialog offers as a new parent. */
+interface MoveTargetInfo {
+  folder: string;
+  pagePath: string;
+  label: string;
+  icon: string | null;
+}
+
 export default class KantanPagesPlugin extends Plugin {
   private data: PagesData = { order: {}, pageLayout: "inside", icons: {} };
 
@@ -201,7 +226,8 @@ export default class KantanPagesPlugin extends Plugin {
     this.registerMarkdownCodeBlockProcessor(BLOCK_LANGUAGE, (_source, el, ctx) => {
       const path = ctx.sourcePath;
       if (!path) return;
-      this.renderBlock(el, path);
+      const container = el.createDiv({ cls: "kantan-pages" });
+      this.updateBlock(container, path, true);
     });
 
     this.addCommand({
@@ -270,6 +296,24 @@ export default class KantanPagesPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "move-page",
+      name: "このページを移動（別のページの下へ）",
+      checkCallback: (checking) => {
+        const file = this.activePageFile();
+        if (!file || !isFolderPage(file.path, (target) => this.exists(target))) return false;
+        if (checking) return true;
+        this.promptMove(file.path);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "open-page-search",
+      name: "ページを検索して開く",
+      callback: () => this.promptPageSearch(),
+    });
+
     this.addRibbonIcon("folder-tree", "かんたんページ: フォルダページを作成", () => this.promptFolderPage(""));
 
     // Make a folder behave like a note: clicking it opens its page, and the
@@ -282,7 +326,10 @@ export default class KantanPagesPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("delete", () => refreshBlocks()));
     this.registerEvent(this.app.vault.on("rename", () => refreshBlocks()));
 
-    this.app.workspace.onLayoutReady(() => this.decorateExplorer());
+    this.app.workspace.onLayoutReady(() => {
+      this.decorateExplorer();
+      void this.cleanStaleData();
+    });
     const redecorate = debounce(() => this.decorateExplorer(), 250, true);
     this.registerEvent(this.app.vault.on("create", () => redecorate()));
     this.registerEvent(this.app.vault.on("delete", () => redecorate()));
@@ -316,7 +363,7 @@ export default class KantanPagesPlugin extends Plugin {
     void this.openPath(page);
   }
 
-  /** Re-renders every open page block. */
+  /** Re-renders only the blocks whose contents actually changed. */
   refreshBlocks(): void {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const file = (leaf.view as unknown as { file?: TFile }).file;
@@ -324,8 +371,7 @@ export default class KantanPagesPlugin extends Plugin {
       const containerEl = (leaf.view as unknown as { containerEl: HTMLElement }).containerEl;
       if (!containerEl) continue;
       for (const block of Array.from(containerEl.querySelectorAll<HTMLElement>(".kantan-pages"))) {
-        block.empty();
-        this.renderBlock(block, file.path);
+        this.updateBlock(block, file.path);
       }
     }
   }
@@ -335,9 +381,24 @@ export default class KantanPagesPlugin extends Plugin {
     const rows = document.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
     for (const row of Array.from(rows)) {
       const path = row.getAttribute("data-path");
-      if (!path) continue;
-      row.toggleClass("kantan-pages-self", isFolderPage(path, (target) => this.exists(target)));
+      if (!path || !isPageFile(path)) continue;
+      const hide = isFolderPage(path, (target) => this.exists(target));
+      if (row.classList.contains("kantan-pages-self") !== hide) row.toggleClass("kantan-pages-self", hide);
     }
+  }
+
+  /** Drops saved order/icons whose files or folders were removed outside the plugin. */
+  private async cleanStaleData(): Promise<void> {
+    const next = pruneMissing({ order: this.data.order, icons: this.data.icons }, (target) => this.exists(target));
+    if (
+      JSON.stringify(next.order) === JSON.stringify(this.data.order) &&
+      JSON.stringify(next.icons) === JSON.stringify(this.data.icons)
+    ) {
+      return;
+    }
+    this.data.order = next.order;
+    this.data.icons = next.icons;
+    await this.saveData(this.data);
   }
 
   /** Whether a path exists in the vault. */
@@ -353,15 +414,6 @@ export default class KantanPagesPlugin extends Plugin {
     const trimmed = emoji.trim();
     if (trimmed === "") delete this.data.icons[path];
     else this.data.icons[path] = trimmed;
-    await this.saveData(this.data);
-  }
-
-  pageLayout(): PageLayout {
-    return this.data.pageLayout;
-  }
-
-  async setPageLayout(layout: PageLayout): Promise<void> {
-    this.data.pageLayout = layout;
     await this.saveData(this.data);
   }
 
@@ -430,6 +482,7 @@ export default class KantanPagesPlugin extends Plugin {
 
   /** Moves a note into a same-name folder so it becomes that folder's page. */
   async convertToPage(file: TFile): Promise<boolean> {
+    const from = file.path;
     const target = pageConversionTarget(file.path, (target) => this.exists(target));
     if (target === null) {
       new Notice("このノートはすでにページか、ページにできない形式です。");
@@ -442,6 +495,11 @@ export default class KantanPagesPlugin extends Plugin {
     try {
       await this.ensureFolder(folderOf(target));
       await this.app.fileManager.renameFile(file, target);
+      const next = remapStore({ order: this.data.order, icons: this.data.icons }, [{ from, to: target }]);
+      this.data.order = next.order;
+      this.data.icons = next.icons;
+      await this.saveData(this.data);
+      this.refreshBlocks();
       new Notice(`ページにしました: ${pageAddress(target)}`);
       return true;
     } catch (error) {
@@ -520,7 +578,7 @@ export default class KantanPagesPlugin extends Plugin {
   promptDelete(path: string): void {
     const folder = pageFolderOf(path, (target) => this.exists(target));
     if (folder === "") return;
-    const scope = countUnder(folder, this.vaultEntries());
+    const scope = countUnder(folder, this.entriesUnder(folder));
     const pageOutside = folderOf(path) !== folder;
     new DeletePageModal(this.app, pageAddress(folder), scope, pageOutside, async () => {
       await this.deletePage(path);
@@ -591,7 +649,94 @@ export default class KantanPagesPlugin extends Plugin {
     await this.saveData(this.data);
   }
 
-  /** Moves a child up or down and re-renders the block. */
+  /** Other pages this page can move under (its current parent excluded). */
+  moveTargetsFor(path: string): MoveTargetInfo[] {
+    const folders = this.app.vault
+      .getAllLoadedFiles()
+      .filter((file): file is TFolder => file instanceof TFolder && file.path !== "/" && file.path !== "")
+      .map((folder) => folder.path);
+    return moveTargetPages(path, folders, (target) => this.exists(target)).map((target) => ({
+      folder: target.folder,
+      pagePath: target.pagePath,
+      label: pageAddress(target.pagePath),
+      icon: this.iconOf(target.pagePath),
+    }));
+  }
+
+  promptMove(path: string): void {
+    const targets = this.moveTargetsFor(path);
+    new MovePageModal(this.app, this, path, targets).open();
+  }
+
+  /** Moves the folder and its page under another parent, keeping icon and order. */
+  async movePage(path: string, targetFolder: string): Promise<boolean> {
+    const plan = pageMovePlan(path, targetFolder, (target) => this.exists(target));
+    if (!plan) {
+      new Notice("その場所には移動できません。");
+      return false;
+    }
+    if (plan.parentTo !== "") {
+      const destination = this.app.vault.getAbstractFileByPath(plan.parentTo);
+      if (!(destination instanceof TFolder)) {
+        new Notice(`移動先のフォルダが見つかりません: ${plan.parentTo}`);
+        return false;
+      }
+    }
+    if (plan.folderFrom !== plan.folderTo && this.exists(plan.folderTo)) {
+      new Notice(`すでにあります: ${plan.folderTo}`);
+      return false;
+    }
+    if (plan.pageFrom !== plan.pageTo && this.exists(plan.pageTo)) {
+      new Notice(`すでにあります: ${plan.pageTo}`);
+      return false;
+    }
+    try {
+      if (plan.folderFrom !== plan.folderTo) {
+        const folder = this.app.vault.getAbstractFileByPath(plan.folderFrom);
+        if (!(folder instanceof TFolder)) throw new Error(`フォルダが見つかりません: ${plan.folderFrom}`);
+        await this.app.fileManager.renameFile(folder, plan.folderTo);
+      }
+      const movedWithFolder =
+        plan.pageFrom === plan.folderFrom || plan.pageFrom.startsWith(`${plan.folderFrom}/`);
+      const intermediate = movedWithFolder
+        ? plan.folderTo + plan.pageFrom.slice(plan.folderFrom.length)
+        : plan.pageFrom;
+      if (intermediate !== plan.pageTo) {
+        const page = this.app.vault.getAbstractFileByPath(intermediate);
+        if (!(page instanceof TFile)) throw new Error(`ページが見つかりません: ${intermediate}`);
+        await this.app.fileManager.renameFile(page, plan.pageTo);
+      }
+      const next = remapStore({ order: this.data.order, icons: this.data.icons }, [
+        { from: plan.folderFrom, to: plan.folderTo },
+        { from: plan.pageFrom, to: plan.pageTo },
+      ]);
+      // Leave the old parent's order and join the end of the new parent's order.
+      const oldList = next.order[plan.parentFrom];
+      if (oldList) {
+        const kept = oldList.filter((item) => item !== plan.pageTo);
+        if (kept.length > 0) next.order[plan.parentFrom] = kept;
+        else delete next.order[plan.parentFrom];
+      }
+      const newList = next.order[plan.parentTo];
+      if (newList && !newList.includes(plan.pageTo)) newList.push(plan.pageTo);
+      this.data.order = next.order;
+      this.data.icons = next.icons;
+      await this.saveData(this.data);
+      this.refreshBlocks();
+      new Notice(`移動しました: ${pageAddress(plan.pageTo)}`);
+      return true;
+    } catch (error) {
+      new Notice(`移動できませんでした: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /** Quick search across pages (Markdown, HTML, and folder pages). */
+  promptPageSearch(): void {
+    new PageSwitcherModal(this.app, this).open();
+  }
+
+  /** Moves a child up or down inside its own group and repaints the block. */
   private async moveChild(
     folder: string,
     path: string,
@@ -599,16 +744,12 @@ export default class KantanPagesPlugin extends Plugin {
     container: HTMLElement,
     sourcePath: string,
   ): Promise<void> {
-    const children = childrenOf(folder, this.vaultEntries(), (target) =>
-      this.app.vault.getAbstractFileByPath(target) !== null,
-    );
-    const current = this.savedOrder(folder).length > 0 ? this.savedOrder(folder) : orderFromChildren(children);
-    const next = moveInOrder(current, path, delta);
-    if (next === current) return;
+    const exists = (target: string) => this.exists(target);
+    const children = childrenOf(folder, this.childEntries(folder), exists);
+    const next = moveInChildren(children, this.savedOrder(folder), path, delta);
+    if (next === null) return;
     await this.saveOrder(folder, next);
-    container.empty();
-    // Re-render the block's own note, not whichever note happens to be active.
-    this.renderBlock(container, sourcePath);
+    this.updateBlock(container, sourcePath, true);
   }
 
   private async ensureFolder(folder: string): Promise<void> {
@@ -634,21 +775,55 @@ export default class KantanPagesPlugin extends Plugin {
     new Notice("子ページ区画を追加しました。");
   }
 
-  /** Renders the breadcrumb, the children list, and the create actions. */
-  private renderBlock(el: HTMLElement, path: string): void {
-    const container = el.createDiv({ cls: "kantan-pages" });
-    const exists = (target: string) => this.app.vault.getAbstractFileByPath(target) !== null;
-
+  /** Everything a block shows, plus a signature used to skip unchanged repaints. */
+  private buildBlockModel(path: string): BlockModel {
+    const exists = (target: string) => this.exists(target);
     const crumbs = breadcrumbChain(path, exists);
+    const isPage = isFolderPage(path, exists);
+    const folder = pageFolderOf(path, exists);
+    const children = isPage
+      ? applyOrder(childrenOf(folder, this.childEntries(folder), exists), this.savedOrder(folder))
+      : [];
+    const parent = parentTargetOf(path, exists);
+    const icon = this.iconOf(path);
+    const signature = JSON.stringify({
+      path,
+      crumbs: crumbs.map((crumb) => [crumb.name, crumb.pagePath]),
+      isPage,
+      folder,
+      parent,
+      icon,
+      children: children.map((child) => [child.path, child.name, child.kind, child.hasPage, this.iconOf(child.path)]),
+    });
+    return { path, crumbs, isPage, folder, address: pageAddress(path), parent, children, icon, signature };
+  }
+
+  /** Repaints a block only when something it shows has changed; keeps the filter text. */
+  private updateBlock(container: HTMLElement, path: string, force = false): void {
+    const model = this.buildBlockModel(path);
+    if (!force && container.dataset.kantanPath === path && container.dataset.kantanSig === model.signature) {
+      return;
+    }
+    const query = container.querySelector<HTMLInputElement>(".kantan-pages-filter")?.value ?? "";
+    container.dataset.kantanPath = path;
+    container.dataset.kantanSig = model.signature;
+    this.paintBlock(container, model, query);
+  }
+
+  private paintBlock(container: HTMLElement, model: BlockModel, query: string): void {
+    container.empty();
+    const { path, crumbs, isPage, folder, address, parent, children, icon } = model;
+
     if (crumbs.length > 0) {
       const bar = container.createDiv({ cls: "kantan-pages-breadcrumb" });
       crumbs.forEach((crumb, index) => {
         if (index > 0) bar.createSpan({ text: "›" });
-        if (crumb.pagePath) {
-          const link = bar.createEl("a", { text: crumb.name, href: crumb.pagePath });
+        const crumbPath = crumb.pagePath;
+        if (crumbPath) {
+          const link = bar.createEl("a", { text: crumb.name, href: crumbPath });
           link.addEventListener("click", (event) => {
             event.preventDefault();
-            void this.openPath(crumb.pagePath!);
+            void this.openPath(crumbPath);
           });
         } else {
           bar.createSpan({ text: crumb.name });
@@ -656,73 +831,81 @@ export default class KantanPagesPlugin extends Plugin {
       });
     }
 
-    // A page lists the folder it stands for: the one it sits in, or the one
-    // beside it in the sibling layout.
-    const folder = pageFolderOf(path, (target) => this.exists(target));
-    const entries = this.vaultEntries();
-    const children = applyOrder(childrenOf(folder, entries, exists), this.savedOrder(folder));
-
     const addressRow = container.createDiv({ cls: "kantan-pages-address" });
-    const ownEmoji = this.iconOf(path);
-    const iconButton = addressRow.createSpan({ cls: "kantan-pages-page-icon", text: ownEmoji ?? "＋" });
+    const iconButton = addressRow.createEl("button", {
+      cls: "kantan-pages-page-icon",
+      text: icon ?? "＋",
+      attr: { type: "button", "aria-label": "アイコンを選ぶ" },
+    });
     iconButton.title = "アイコンを選ぶ";
     iconButton.addEventListener("click", (event) => {
       event.preventDefault();
-      new IconPickerModal(this.app, ownEmoji ?? "", async (emoji) => {
+      new IconPickerModal(this.app, icon ?? "", async (emoji) => {
         await this.setIcon(path, emoji);
-        container.empty();
-        this.renderBlock(container, path);
+        this.updateBlock(container, path, true);
       }).open();
     });
     setIcon(addressRow.createSpan({ cls: "kantan-pages-icon" }), "link");
-    const address = pageAddress(path);
-    const addressText = addressRow.createEl("code", { text: address, cls: "kantan-pages-address-text" });
+    const addressText = addressRow.createEl("code", {
+      text: address,
+      cls: "kantan-pages-address-text",
+      attr: { role: "button", tabindex: "0", "aria-label": `${address} をコピー` },
+    });
     addressText.title = "クリックでコピー";
     addressText.addEventListener("click", async (event) => {
       event.preventDefault();
       await navigator.clipboard.writeText(address);
       new Notice(`コピーしました: ${address}`);
     });
+    addressText.addEventListener("keydown", async (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      await navigator.clipboard.writeText(address);
+      new Notice(`コピーしました: ${address}`);
+    });
 
-    // The page menu, in Notion's "…" position: rename and delete live here.
-    const more = addressRow.createSpan({ cls: "kantan-pages-more" });
+    // The page menu, in Notion's "…" position: rename, move and delete live here.
+    const more = addressRow.createEl("button", {
+      cls: "kantan-pages-more",
+      attr: { type: "button", "aria-label": "ページのメニュー（名前の変更・移動・削除）" },
+    });
     setIcon(more, "more-horizontal");
-    more.title = "ページのメニュー（名前の変更・削除）";
+    more.title = "ページのメニュー（名前の変更・移動・削除）";
     more.addEventListener("click", (event) => {
       event.preventDefault();
       void this.openPageInfo(path);
     });
 
-    const parent = parentTargetOf(path, exists);
-    if (parent) {
+    const parentInfo = parent;
+    if (parentInfo) {
       const parentRow = container.createDiv({
-        cls: parent.pagePath ? "kantan-pages-parent" : "kantan-pages-parent is-missing",
+        cls: parentInfo.pagePath ? "kantan-pages-parent" : "kantan-pages-parent is-missing",
       });
       setIcon(parentRow.createSpan({ cls: "kantan-pages-icon" }), "corner-left-up");
       parentRow.createSpan({ cls: "kantan-pages-parent-label", text: "親ページ：" });
-      const target = parent.pagePath;
+      const target = parentInfo.pagePath;
       if (target) {
-        const link = parentRow.createEl("a", { text: parent.name, href: target });
+        const link = parentRow.createEl("a", { text: parentInfo.name, href: target });
         link.addEventListener("click", (event) => {
           event.preventDefault();
           void this.openPath(target);
         });
       } else {
         // The folder above has no page yet: offer to make one from here.
-        parentRow.createSpan({ cls: "kantan-pages-parent-missing", text: `${parent.name}（ページなし）` });
+        parentRow.createSpan({ cls: "kantan-pages-parent-missing", text: `${parentInfo.name}（ページなし）` });
         const create = parentRow.createEl("a", { text: "つくる", cls: "kantan-pages-parent-create" });
-        create.title = `${parent.folder} のページを作る`;
+        create.title = `${parentInfo.folder} のページを作る`;
         create.addEventListener("click", (event) => {
           event.preventDefault();
-          void this.createPageForFolder(parent.folder);
+          void this.createPageForFolder(parentInfo.folder);
         });
       }
     }
 
     // Only a folder page has a container of its own. A plain note shows where it
     // belongs, without pretending its siblings are its children.
-    if (!isFolderPage(path, (target) => this.exists(target))) {
-      if (!parent) {
+    if (!isPage) {
+      if (!parentInfo) {
         container.createDiv({ cls: "kantan-pages-empty", text: "このノートはまだどのページにも入っていません。" });
       }
       return;
@@ -731,51 +914,73 @@ export default class KantanPagesPlugin extends Plugin {
     container.createDiv({ cls: "kantan-pages-children-title", text: "子ページ" });
     const list = container.createDiv({ cls: "kantan-pages-children" });
 
-    const drawChildren = (query: string) => {
+    const drawChildren = (filterText: string) => {
       list.empty();
-      const shown = filterChildren(children, query);
-      shown.forEach((child) => {
+      const shown = filterChildren(children, filterText);
+      for (const child of shown) {
         const index = children.indexOf(child);
-        this.renderChild(list, child, folder, container, path, index, children.length);
-      });
+        this.renderChild({
+          list,
+          child,
+          folder,
+          container,
+          sourcePath: path,
+          canUp: sameGroupNeighbour(children, index, -1) >= 0,
+          canDown: sameGroupNeighbour(children, index, 1) >= 0,
+        });
+      }
       if (shown.length === 0) {
         list.createDiv({
           cls: "kantan-pages-empty",
-          text: query === "" ? "まだ子ページがありません。" : "見つかりません。",
+          text: filterText === "" ? "まだ子ページがありません。" : "見つかりません。",
         });
       }
-      const addFolder = list.createDiv({ cls: "kantan-pages-child is-new" });
-    setIcon(addFolder.createSpan({ cls: "kantan-pages-icon" }), "folder-plus");
-    addFolder.createSpan({ text: "子ページ（フォルダ）を作成" });
+      const addFolder = list.createEl("button", {
+        cls: "kantan-pages-child is-new",
+        attr: { type: "button" },
+      });
+      setIcon(addFolder.createSpan({ cls: "kantan-pages-icon" }), "folder-plus");
+      addFolder.createSpan({ text: "子ページ（フォルダ）を作成" });
       addFolder.addEventListener("click", () => this.promptFolderPage(folder));
 
-      const addNote = list.createDiv({ cls: "kantan-pages-child is-new" });
+      const addNote = list.createEl("button", {
+        cls: "kantan-pages-child is-new",
+        attr: { type: "button" },
+      });
       setIcon(addNote.createSpan({ cls: "kantan-pages-icon" }), "file-plus");
       addNote.createSpan({ text: "子ノートを作成" });
       addNote.addEventListener("click", () => this.promptChildNote(folder));
     };
 
-    if (children.length > 4) {
+    const showFilter = children.length > 4;
+    let filterText = "";
+    if (showFilter) {
       const filter = container.createEl("input", {
         type: "text",
         cls: "kantan-pages-filter",
-        attr: { placeholder: "子ページを絞り込む" },
+        attr: { placeholder: "子ページを絞り込む", "aria-label": "子ページを絞り込む" },
       });
+      filter.value = query;
+      filterText = query;
       filter.addEventListener("input", () => drawChildren(filter.value));
     }
-    drawChildren("");
+    drawChildren(filterText);
   }
 
-  private renderChild(
-    list: HTMLElement,
-    child: ChildEntry,
-    folder: string,
-    container: HTMLElement,
-    sourcePath: string,
-    index: number,
-    total: number,
-  ): void {
-    const row = list.createDiv({ cls: "kantan-pages-child" });
+  private renderChild(args: {
+    list: HTMLElement;
+    child: ChildEntry;
+    folder: string;
+    container: HTMLElement;
+    sourcePath: string;
+    canUp: boolean;
+    canDown: boolean;
+  }): void {
+    const { list, child, folder, container, sourcePath, canUp, canDown } = args;
+    const row = list.createDiv({
+      cls: "kantan-pages-child",
+      attr: { role: "button", tabindex: "0" },
+    });
     const emoji = this.iconOf(child.path);
     if (emoji) {
       row.createSpan({ cls: "kantan-pages-emoji", text: emoji });
@@ -788,28 +993,44 @@ export default class KantanPagesPlugin extends Plugin {
       row.createSpan({ cls: "kantan-pages-empty", text: "（ページなし）" });
     }
     const controls = row.createDiv({ cls: "kantan-pages-order" });
-    const up = controls.createSpan({ cls: "kantan-pages-order-button", text: "↑" });
+    const up = controls.createEl("button", {
+      cls: canUp ? "kantan-pages-order-button" : "kantan-pages-order-button is-disabled",
+      text: "↑",
+      attr: { type: "button", "aria-label": `${child.name} を上へ` },
+    });
     up.title = "上へ";
+    up.disabled = !canUp;
     up.addEventListener("click", (event) => {
       event.stopPropagation();
       void this.moveChild(folder, child.path, -1, container, sourcePath);
     });
-    const down = controls.createSpan({ cls: "kantan-pages-order-button", text: "↓" });
+    const down = controls.createEl("button", {
+      cls: canDown ? "kantan-pages-order-button" : "kantan-pages-order-button is-disabled",
+      text: "↓",
+      attr: { type: "button", "aria-label": `${child.name} を下へ` },
+    });
     down.title = "下へ";
+    down.disabled = !canDown;
     down.addEventListener("click", (event) => {
       event.stopPropagation();
       void this.moveChild(folder, child.path, 1, container, sourcePath);
     });
-    if (index === 0) up.addClass("is-disabled");
-    if (index === total - 1) down.addClass("is-disabled");
 
-    row.addEventListener("click", () => {
+    const open = () => {
       if (child.kind === "folder" && !child.hasPage) {
         // A folder without a page: offer to make one from the folder name.
         this.promptFolderPage(folderOf(`${child.path}/x`));
         return;
       }
       void this.openPath(child.path);
+    };
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", (event) => {
+      if (event.target !== row) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        open();
+      }
     });
   }
 
@@ -818,7 +1039,7 @@ export default class KantanPagesPlugin extends Plugin {
   pageInfo(path: string): { parent: ParentTarget | null; children: ChildEntry[] } {
     const exists = (target: string) => this.exists(target);
     const folder = pageFolderOf(path, exists);
-    const children = applyOrder(childrenOf(folder, this.vaultEntries(), exists), this.savedOrder(folder));
+    const children = applyOrder(childrenOf(folder, this.childEntries(folder), exists), this.savedOrder(folder));
     return { parent: parentTargetOf(path, exists), children };
   }
 
@@ -852,18 +1073,32 @@ export default class KantanPagesPlugin extends Plugin {
     new Notice(`見つかりません: ${path}`);
   }
 
-  private vaultEntries(): VaultEntry[] {
+  /** Direct children of one folder, read from the folder node (no vault-wide scan). */
+  private childEntries(folder: string): VaultEntry[] {
+    const node = folder === "" ? this.app.vault.getRoot() : this.app.vault.getAbstractFileByPath(folder);
+    if (!(node instanceof TFolder)) return [];
+    return node.children.map((child) => ({
+      path: child.path,
+      kind: child instanceof TFolder ? "folder" : "file",
+    }));
+  }
+
+  /** All entries below one folder, for the delete confirmation count. */
+  private entriesUnder(folder: string): VaultEntry[] {
+    const node = this.app.vault.getAbstractFileByPath(folder);
+    if (!(node instanceof TFolder)) return [];
     const entries: VaultEntry[] = [];
-    for (const file of this.app.vault.getFiles()) entries.push({ path: file.path, kind: "file" });
-    const walk = (folder: TFolder) => {
-      for (const child of folder.children) {
+    const walk = (dir: TFolder) => {
+      for (const child of dir.children) {
         if (child instanceof TFolder) {
           entries.push({ path: child.path, kind: "folder" });
           walk(child);
+        } else {
+          entries.push({ path: child.path, kind: "file" });
         }
       }
     };
-    walk(this.app.vault.getRoot());
+    walk(node);
     return entries;
   }
 }
@@ -997,6 +1232,15 @@ class PageInfoModal extends Modal {
           }),
         );
       new Setting(contentEl)
+        .setName("移動")
+        .setDesc("別のページの下へ、フォルダごと移します。")
+        .addButton((button) =>
+          button.setButtonText("移動").onClick(() => {
+            this.close();
+            this.pages.promptMove(this.path);
+          }),
+        );
+      new Setting(contentEl)
         .setName("削除")
         .setDesc("フォルダの中身ごとゴミ箱へ移します。")
         .addButton((button) =>
@@ -1070,6 +1314,176 @@ class DeletePageModal extends Modal {
           void this.onConfirm();
         }),
       );
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+class MovePageModal extends Modal {
+  private readonly pages: KantanPagesPlugin;
+  private readonly path: string;
+  private readonly targets: MoveTargetInfo[];
+
+  constructor(app: App, pages: KantanPagesPlugin, path: string, targets: MoveTargetInfo[]) {
+    super(app);
+    this.pages = pages;
+    this.path = path;
+    this.targets = targets;
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    contentEl.createEl("h2", { text: "ページを移動" });
+    contentEl.createEl("p", {
+      cls: "kantan-pages-empty",
+      text: `${pageAddress(this.path)} を別のページの下に移します。`,
+    });
+    const filter = contentEl.createEl("input", {
+      type: "text",
+      cls: "kantan-pages-filter",
+      attr: { placeholder: "移動先のページを絞り込む", "aria-label": "移動先を絞り込む" },
+    });
+    const list = contentEl.createDiv({ cls: "kantan-pages-children" });
+
+    const draw = (query: string) => {
+      list.empty();
+      const text = query.trim().toLowerCase();
+      // Always offered: back to the top level.
+      const rootRow = list.createDiv({ cls: "kantan-pages-child", attr: { role: "button", tabindex: "0" } });
+      setIcon(rootRow.createSpan({ cls: "kantan-pages-icon" }), "corner-left-up");
+      rootRow.createSpan({ text: "（最上位）" });
+      const chooseRoot = () => {
+        void this.choose("");
+      };
+      rootRow.addEventListener("click", chooseRoot);
+      rootRow.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          chooseRoot();
+        }
+      });
+      const shown = this.targets.filter(
+        (target) => text === "" || target.label.toLowerCase().includes(text) || target.folder.toLowerCase().includes(text),
+      );
+      for (const target of shown) {
+        const row = list.createDiv({ cls: "kantan-pages-child", attr: { role: "button", tabindex: "0" } });
+        if (target.icon) row.createSpan({ cls: "kantan-pages-emoji", text: target.icon });
+        else setIcon(row.createSpan({ cls: "kantan-pages-icon" }), "folder");
+        row.createSpan({ text: target.label });
+        const choose = () => {
+          void this.choose(target.folder);
+        };
+        row.addEventListener("click", choose);
+        row.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            choose();
+          }
+        });
+      }
+      if (shown.length === 0 && text !== "") {
+        list.createDiv({ cls: "kantan-pages-empty", text: "見つかりません。" });
+      }
+    };
+    filter.addEventListener("input", () => draw(filter.value));
+    draw("");
+    window.setTimeout(() => filter.focus(), 0);
+  }
+
+  private async choose(folder: string): Promise<void> {
+    const moved = await this.pages.movePage(this.path, folder);
+    if (moved) this.close();
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+class PageSwitcherModal extends Modal {
+  private readonly pages: KantanPagesPlugin;
+  private rows: Array<{ path: string; label: string; icon: string | null }> = [];
+  private selected = 0;
+  private listEl!: HTMLElement;
+
+  constructor(app: App, pages: KantanPagesPlugin) {
+    super(app);
+    this.pages = pages;
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    contentEl.createEl("h2", { text: "ページを検索して開く" });
+    const input = contentEl.createEl("input", {
+      type: "text",
+      cls: "kantan-pages-filter",
+      attr: { placeholder: "ページ名またはパス（例: タスク）", "aria-label": "ページを検索" },
+    });
+    this.listEl = contentEl.createDiv({ cls: "kantan-pages-children kantan-pages-switcher" });
+    input.addEventListener("input", () => {
+      this.selected = 0;
+      this.render(input.value);
+    });
+    input.addEventListener("keydown", (event) => this.onKey(event));
+    this.render("");
+    window.setTimeout(() => input.focus(), 0);
+  }
+
+  private render(query: string): void {
+    this.listEl.empty();
+    const text = query.trim().toLowerCase();
+    const matched = this.app.vault
+      .getFiles()
+      .filter((file) => isPageFile(file.path) && (text === "" || file.path.toLowerCase().includes(text)))
+      .sort((left, right) => left.path.localeCompare(right.path, "ja"));
+    const capped = matched.slice(0, 60);
+    this.rows = capped.map((file) => ({
+      path: file.path,
+      label: pageAddress(file.path),
+      icon: this.pages.iconOf(file.path),
+    }));
+    if (this.selected >= this.rows.length) this.selected = 0;
+    this.rows.forEach((row, index) => {
+      const el = this.listEl.createDiv({
+        cls: index === this.selected ? "kantan-pages-child is-selected" : "kantan-pages-child",
+        attr: { role: "option" },
+      });
+      if (row.icon) el.createSpan({ cls: "kantan-pages-emoji", text: row.icon });
+      else setIcon(el.createSpan({ cls: "kantan-pages-icon" }), row.path.toLowerCase().endsWith(".html") ? "globe" : "file-text");
+      el.createSpan({ text: row.label });
+      el.addEventListener("click", () => this.openFile(row.path));
+    });
+    if (this.rows.length === 0) {
+      this.listEl.createDiv({ cls: "kantan-pages-empty", text: "見つかりません。" });
+    }
+    if (matched.length > capped.length) {
+      this.listEl.createDiv({
+        cls: "kantan-pages-empty",
+        text: `ほかに ${matched.length - capped.length} 件あります。絞り込んでください。`,
+      });
+    }
+  }
+
+  private onKey(event: KeyboardEvent): void {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (this.rows.length === 0) return;
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      this.selected = (this.selected + delta + this.rows.length) % this.rows.length;
+      const input = this.listEl.parentElement?.querySelector("input");
+      this.render(input?.value ?? "");
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const row = this.rows[this.selected];
+      if (row) this.openFile(row.path);
+    }
+  }
+
+  private openFile(path: string): void {
+    this.close();
+    void this.pages.openByPath(path);
   }
 
   override onClose(): void {
