@@ -1,8 +1,6 @@
 import {
   App,
-  Component,
   ItemView,
-  MarkdownRenderer,
   MarkdownView,
   Modal,
   Notice,
@@ -173,16 +171,10 @@ export default class KantanPagesPlugin extends Plugin {
   private data: PagesData = { order: {}, pageLayout: "inside", icons: {}, openTreeOnStart: false };
   private readonly treeViews = new Set<PageTreeView>();
   private readonly collapsedFolders = new Set<string>();
-  private peekEl: HTMLElement | null = null;
-  private peekBody: HTMLElement | null = null;
-  private peekTitleEl: HTMLElement | null = null;
-  private peekAddressEl: HTMLElement | null = null;
-  private peekEmojiEl: HTMLElement | null = null;
-  private peekBack: HTMLElement | null = null;
-  private peekComponent: Component | null = null;
-  private peekStack: string[] = [];
+  private peekLeaf: WorkspaceLeaf | null = null;
+  private peekTabsEl: HTMLElement | null = null;
+  private peekResizer: HTMLElement | null = null;
   private peekKeyHandler: ((event: KeyboardEvent) => void) | null = null;
-  private peekTimer: number | null = null;
 
   override async onload(): Promise<void> {
     const saved = (await this.loadData()) as Partial<PagesData> | null;
@@ -375,6 +367,31 @@ export default class KantanPagesPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "close-side-peek",
+      name: "サイドピークを閉じる",
+      checkCallback: (checking) => {
+        if (!this.peekOpen()) return false;
+        if (checking) return true;
+        this.closePeek();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "side-peek-to-main",
+      name: "サイドピークのページをメインで開く",
+      checkCallback: (checking) => {
+        const file = this.peekFile();
+        if (!file) return false;
+        if (checking) return true;
+        const target = this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit);
+        this.closePeek();
+        void (target ? target.openFile(file) : this.openPath(file.path));
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: "insert-page-link",
       name: "選択テキストにページのリンクを挿入",
       checkCallback: (checking) => {
@@ -420,25 +437,21 @@ export default class KantanPagesPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("file-open", () => this.highlightTree()));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.highlightTree()));
     this.registerEvent(
-      this.app.vault.on("modify", (file) => {
-        if (this.peekStack[this.peekStack.length - 1] === file.path) this.schedulePeekRender();
-      }),
-    );
-    this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (this.peekStack.includes(file.path)) this.closePeek();
+        const current = this.peekFile();
+        if (current && current.path === file.path) this.closePeek();
       }),
     );
     this.registerEvent(
-      this.app.vault.on("rename", (file, oldPath) => {
-        const current = this.peekStack[this.peekStack.length - 1];
-        if (current === oldPath) {
-          this.peekStack[this.peekStack.length - 1] = file.path;
-          this.schedulePeekRender();
+      this.app.workspace.on("layout-change", () => {
+        if (!this.peekOpen()) return;
+        if (this.app.workspace.rightSplit.collapsed) {
+          this.closePeek();
+          return;
         }
+        if (!this.peekLeaf?.view?.containerEl?.isConnected) this.closePeek();
       }),
     );
-    this.registerDomEvent(window, "resize", () => this.positionPeek());
     const redecorate = debounce(() => this.decorateExplorer(), 250, true);
     this.registerEvent(this.app.vault.on("create", () => redecorate()));
     this.registerEvent(this.app.vault.on("delete", () => redecorate()));
@@ -1313,158 +1326,120 @@ export default class KantanPagesPlugin extends Plugin {
   }
 
   /**
-   * Notion's side peek: show a page in a panel that floats over the right side
-   * of the workspace, so the page behind it stays open.
+   * Notion's side peek: open the page in a real editor inside the right
+   * sidebar, floated over the workspace so the page behind it stays visible.
    */
-  async openPeek(path: string, push = true): Promise<void> {
+  async openPeek(path: string): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) {
       new Notice(`見つかりません: ${path}`);
       return;
     }
     if (!path.toLowerCase().endsWith(".md")) {
-      // HTML pages cannot be rendered by the markdown renderer; open them in the main view.
+      // HTML pages cannot be edited as markdown; open them in the main view.
       await this.openPath(path);
       this.closePeek();
       return;
     }
-    if (push) {
-      if (this.peekStack[this.peekStack.length - 1] !== path) this.peekStack.push(path);
-    } else {
-      this.peekStack = [path];
+    const workspace = this.app.workspace;
+    let leaf = this.peekLeaf;
+    if (!leaf || !leaf.view?.containerEl?.isConnected) {
+      leaf = workspace.getRightLeaf(true);
+      if (!leaf) {
+        new Notice("右サイドバーを開けませんでした。");
+        return;
+      }
+      this.peekLeaf = leaf;
     }
-    this.ensurePeek();
-    await this.renderPeek();
+    await leaf.openFile(file, { active: false });
+    const tabs = leaf.view.containerEl.closest<HTMLElement>(".workspace-tabs");
+    if (tabs) {
+      tabs.addClass("kantan-pages-peek-tabs");
+      this.peekTabsEl = tabs;
+    }
+    const rightSplit = workspace.rightSplit as { expand?: () => void; collapsed?: boolean };
+    if (rightSplit.collapsed) {
+      if (typeof rightSplit.expand === "function") rightSplit.expand();
+      else await workspace.revealLeaf(leaf);
+    }
+    document.body.addClass("kantan-pages-peek-open");
+    this.ensurePeekResizer();
+    this.registerPeekKey();
   }
 
   closePeek(): void {
-    if (this.peekTimer !== null) {
-      window.clearTimeout(this.peekTimer);
-      this.peekTimer = null;
+    document.body.removeClass("kantan-pages-peek-open");
+    document.body.style.removeProperty("--kantan-peek-width");
+    if (this.peekTabsEl) {
+      this.peekTabsEl.removeClass("kantan-pages-peek-tabs");
+      this.peekTabsEl = null;
     }
-    this.peekComponent?.unload();
-    this.peekComponent = null;
-    this.peekEl?.remove();
-    this.peekEl = null;
-    this.peekBody = null;
-    this.peekTitleEl = null;
-    this.peekAddressEl = null;
-    this.peekEmojiEl = null;
-    this.peekBack = null;
-    this.peekStack = [];
+    if (this.peekLeaf) {
+      try {
+        this.peekLeaf.detach();
+      } catch {
+        // Already closed by the user.
+      }
+      this.peekLeaf = null;
+    }
+    this.peekResizer?.remove();
+    this.peekResizer = null;
     if (this.peekKeyHandler) {
       document.removeEventListener("keydown", this.peekKeyHandler, true);
       this.peekKeyHandler = null;
     }
   }
 
-  private ensurePeek(): void {
-    if (this.peekEl?.isConnected) return;
-    const panel = document.body.createDiv({ cls: "kantan-pages-peek" });
-    this.peekEl = panel;
-    const header = panel.createDiv({ cls: "kantan-pages-peek-header" });
-    const back = header.createEl("button", {
-      cls: "kantan-pages-peek-icon",
-      attr: { type: "button", "aria-label": "戻る" },
+  peekOpen(): boolean {
+    return (
+      document.body.hasClass("kantan-pages-peek-open") &&
+      !!this.peekLeaf &&
+      !!this.peekLeaf.view?.containerEl?.isConnected
+    );
+  }
+
+  private peekFile(): TFile | null {
+    const view = this.peekLeaf?.view as { file?: TFile } | undefined;
+    return view?.file instanceof TFile ? view.file : null;
+  }
+
+  /** A drag handle on the left edge so the overlay can be resized like Notion's peek. */
+  private ensurePeekResizer(): void {
+    if (this.peekResizer?.isConnected) return;
+    const split = (this.app.workspace.rightSplit as { containerEl?: HTMLElement }).containerEl;
+    if (!split) return;
+    const resizer = split.createDiv({ cls: "kantan-pages-peek-resizer" });
+    this.peekResizer = resizer;
+    resizer.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = split.getBoundingClientRect().width;
+      const onMove = (move: PointerEvent) => {
+        const wanted = startWidth + (startX - move.clientX);
+        const max = Math.max(420, window.innerWidth - 360);
+        const width = Math.min(Math.max(wanted, 360), max);
+        document.body.style.setProperty("--kantan-peek-width", `${Math.round(width)}px`);
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
     });
-    setIcon(back, "chevron-left");
-    back.addEventListener("click", () => this.peekBackwards());
-    this.peekBack = back;
-    this.peekEmojiEl = header.createSpan({ cls: "kantan-pages-peek-emoji" });
-    const titles = header.createDiv({ cls: "kantan-pages-peek-titles" });
-    this.peekTitleEl = titles.createDiv({ cls: "kantan-pages-peek-title" });
-    this.peekAddressEl = titles.createDiv({ cls: "kantan-pages-peek-address" });
-    const actions = header.createDiv({ cls: "kantan-pages-peek-actions" });
-    const main = actions.createEl("button", {
-      cls: "kantan-pages-peek-icon",
-      attr: { type: "button", "aria-label": "メインで開く" },
-    });
-    setIcon(main, "maximize-2");
-    main.title = "メインで開く";
-    main.addEventListener("click", () => {
-      const path = this.peekStack[this.peekStack.length - 1];
-      if (!path) return;
-      this.closePeek();
-      void this.openPath(path);
-    });
-    const close = actions.createEl("button", {
-      cls: "kantan-pages-peek-icon",
-      attr: { type: "button", "aria-label": "閉じる" },
-    });
-    setIcon(close, "x");
-    close.addEventListener("click", () => this.closePeek());
-    const body = panel.createDiv({ cls: "kantan-pages-peek-body markdown-rendered" });
-    this.peekBody = body;
-    body.addEventListener("click", (event) => this.onPeekClick(event));
+  }
+
+  private registerPeekKey(): void {
+    if (this.peekKeyHandler) return;
     this.peekKeyHandler = (event) => {
-      if (event.key === "Escape") this.closePeek();
+      if (event.key !== "Escape") return;
+      const active = document.activeElement as HTMLElement | null;
+      // While typing in the peek, Escape belongs to the editor (autocomplete etc.).
+      if (active?.closest(".kantan-pages-peek-tabs")) return;
+      this.closePeek();
     };
     document.addEventListener("keydown", this.peekKeyHandler, true);
-    this.positionPeek();
   }
-
-  private positionPeek(): void {
-    if (!this.peekEl) return;
-    const workspace = document.querySelector<HTMLElement>(".workspace");
-    const top = workspace ? Math.max(0, workspace.getBoundingClientRect().top) : 0;
-    this.peekEl.style.top = `${top}px`;
-  }
-
-  private async renderPeek(): Promise<void> {
-    const path = this.peekStack[this.peekStack.length - 1];
-    const body = this.peekBody;
-    if (!path || !body) {
-      this.closePeek();
-      return;
-    }
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile)) {
-      this.closePeek();
-      return;
-    }
-    const icon = this.iconOf(path) ?? (path.toLowerCase().endsWith(".html") ? "🌐" : "📄");
-    this.peekEmojiEl?.setText(icon);
-    this.peekTitleEl?.setText(stemOf(path));
-    this.peekAddressEl?.setText(pageAddress(path));
-    this.peekBack?.toggleClass("is-hidden", this.peekStack.length < 2);
-    body.empty();
-    body.scrollTop = 0;
-    const component = new Component();
-    component.load();
-    this.peekComponent?.unload();
-    this.peekComponent = component;
-    const text = await this.app.vault.cachedRead(file);
-    await MarkdownRenderer.render(this.app, text, body, path, component);
-  }
-
-  private peekBackwards(): void {
-    if (this.peekStack.length < 2) return;
-    this.peekStack.pop();
-    void this.renderPeek();
-  }
-
-  private onPeekClick(event: MouseEvent): void {
-    const target = event.target as HTMLElement | null;
-    const anchor = target?.closest("a.internal-link") as HTMLAnchorElement | null;
-    if (!anchor) return;
-    const href = anchor.getAttribute("data-href") ?? anchor.getAttribute("href") ?? "";
-    if (!href || href.startsWith("#")) return;
-    const from = this.peekStack[this.peekStack.length - 1] ?? "";
-    const resolved = this.app.metadataCache.getFirstLinkpathDest(href, from);
-    event.preventDefault();
-    event.stopPropagation();
-    if (resolved) void this.openPeek(resolved.path);
-    else void this.openPeek(href);
-  }
-
-  private schedulePeekRender(): void {
-    if (this.peekTimer !== null) window.clearTimeout(this.peekTimer);
-    this.peekTimer = window.setTimeout(() => {
-      this.peekTimer = null;
-      void this.renderPeek();
-    }, 250);
-  }
-
   /** Direct children of one folder, read from the folder node (no vault-wide scan). */
   private childEntries(folder: string): VaultEntry[] {
     const node = folder === "" ? this.app.vault.getRoot() : this.app.vault.getAbstractFileByPath(folder);
@@ -2039,7 +2014,7 @@ class KantanPagesSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Option+クリックで右のオーバーレイに開く（サイドピーク）")
-      .setDesc("Notion と同じく、ページを Option+クリック（Mac）／Alt+クリックで、メインを残したまま右に表示します。通常のクリックはメインで開きます。")
+      .setDesc("Notion と同じく、ページを Option+クリック（Mac）／Alt+クリックで、メインを残したまま右のオーバーレイ（編集できるエディタ）で開きます。通常のクリックはメインで開きます。")
       .addToggle((toggle) =>
         toggle.setValue(this.pages.peekChildPages()).onChange(async (value) => {
           await this.pages.setPeekChildPages(value);
