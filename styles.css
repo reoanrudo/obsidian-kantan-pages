@@ -293,3 +293,81 @@ button.kantan-pages-child {
 .kantan-pages-modal-children h3 {
   margin-bottom: var(--size-2-2);
 }
+
+/* Sidebar page tree. */
+.kantan-pages-tree {
+  padding: var(--size-4-2) var(--size-4-2) var(--size-4-4);
+}
+
+.kantan-pages-tree-header {
+  margin-bottom: var(--size-2-3);
+}
+
+.kantan-pages-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.kantan-pages-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  padding-left: calc(6px + var(--kantan-depth, 0) * 14px);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  color: var(--text-normal);
+}
+
+.kantan-pages-tree-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.kantan-pages-tree-row.is-active {
+  background: var(--background-modifier-active-hover);
+  font-weight: 600;
+}
+
+.kantan-pages-tree-row.is-unpaged .kantan-pages-tree-name {
+  color: var(--text-muted);
+}
+
+.kantan-pages-tree-row .kantan-pages-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.kantan-pages-tree-twist {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.kantan-pages-tree-twist.is-empty {
+  visibility: hidden;
+}
+
+.kantan-pages-tree-twist .svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.kantan-pages-tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

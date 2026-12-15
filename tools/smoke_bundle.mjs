@@ -11,6 +11,9 @@ const obsidianStub = new Proxy(
     get: (_target, name) => {
       if (name === "Plugin") return class {};
       if (name === "PluginSettingTab") return class {};
+      if (name === "ItemView") return class {};
+      if (name === "MarkdownView") return class {};
+      if (name === "WorkspaceLeaf") return class {};
       if (name === "Setting") return class { setName() { return this; } setDesc() { return this; } addDropdown() { return this; } addButton() { return this; } };
       if (name === "Modal") return class {};
       if (name === "Setting") return class {};

@@ -28,6 +28,7 @@ import {
   folderPageTemplate,
   isFolderPage,
   isUnder,
+  linkTargetFor,
   pagePathForFolder,
   pageMovePlan,
   pageRenamePlan,
@@ -513,4 +514,11 @@ test("stale saved paths are cleaned on load", () => {
     order: { A: ["A/A.md", "A/メモ.md"] },
     icons: { "A/A.md": "🎯", "A/メモ.md": "📄" },
   });
+});
+
+test("a link target drops .md but keeps other extensions", () => {
+  assert.equal(linkTargetFor("A/タスク/タスク.md"), "A/タスク/タスク");
+  assert.equal(linkTargetFor("メモ.md"), "メモ");
+  assert.equal(linkTargetFor("A/資料.html"), "A/資料.html");
+  assert.equal(linkTargetFor("A/B.MD"), "A/B");
 });

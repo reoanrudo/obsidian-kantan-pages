@@ -267,6 +267,11 @@ export function pageAddress(path: string): string {
   return path.replace(/\.(md|html)$/i, "");
 }
 
+/** The target to put inside [[...]] for a page: .md is dropped, other extensions stay. */
+export function linkTargetFor(path: string): string {
+  return path.toLowerCase().endsWith(".md") ? path.slice(0, -3) : path;
+}
+
 /** Where a note should move to become its own folder's page. */
 export function pageConversionTarget(path: string, exists: (path: string) => boolean = () => false): string | null {
   if (!isPageFile(path) || isFolderPage(path, exists)) return null;
