@@ -1,7 +1,7 @@
 {
   "id": "kantan-pages",
   "name": "かんたんページ",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "minAppVersion": "1.5.0",
   "description": "フォルダを「ページ」として扱い、Notion のように子ページを持つノートを作れます。",
   "author": "taguchireo",

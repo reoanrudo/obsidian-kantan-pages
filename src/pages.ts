@@ -336,6 +336,21 @@ export function filterChildren(children: ChildEntry[], query: string): ChildEntr
   return children.filter((child) => child.name.toLowerCase().includes(text));
 }
 
+/**
+ * Narrows an already-sorted page list while the search box changes.
+ * Each row carries its lowercased path so keystrokes do not re-sort or
+ * re-lowercase the whole vault.
+ */
+export function matchPageRows<T extends { lower: string }>(
+  rows: T[],
+  query: string,
+  limit = 60,
+): { shown: T[]; total: number } {
+  const text = query.trim().toLowerCase();
+  const matched = text === "" ? rows : rows.filter((row) => row.lower.includes(text));
+  return { shown: matched.slice(0, limit), total: matched.length };
+}
+
 /** The icon to show for a page: a saved emoji, or a fallback by kind. */
 export function iconFor(path: string, icons: Record<string, string>, fallback: string): string {
   return icons[path] ?? fallback;

@@ -26,6 +26,7 @@ import {
   isFolderPage,
   isPageFile,
   linkTargetFor,
+  matchPageRows,
   noteTemplate,
   filterChildren,
   applyOrder,
@@ -171,6 +172,7 @@ export default class KantanPagesPlugin extends Plugin {
   private data: PagesData = { order: {}, pageLayout: "inside", icons: {}, openTreeOnStart: false };
   private readonly treeViews = new Set<PageTreeView>();
   private readonly collapsedFolders = new Set<string>();
+  private treeCache: TreeNode[] | null = null;
   private peekLeaf: WorkspaceLeaf | null = null;
   private peekTabsEl: HTMLElement | null = null;
   private peekResizer: HTMLElement | null = null;
@@ -425,9 +427,15 @@ export default class KantanPagesPlugin extends Plugin {
     // Re-draw the page blocks of open notes when the vault changes, so a new
     // child shows up without reopening the note.
     const refreshBlocks = debounce(() => this.refreshBlocks(), 400, true);
-    this.registerEvent(this.app.vault.on("create", () => refreshBlocks()));
-    this.registerEvent(this.app.vault.on("delete", () => refreshBlocks()));
-    this.registerEvent(this.app.vault.on("rename", () => refreshBlocks()));
+    const redecorate = debounce(() => this.decorateExplorer(), 250, true);
+    const onVaultChanged = () => {
+      this.invalidateTree();
+      refreshBlocks();
+      redecorate();
+    };
+    this.registerEvent(this.app.vault.on("create", onVaultChanged));
+    this.registerEvent(this.app.vault.on("delete", onVaultChanged));
+    this.registerEvent(this.app.vault.on("rename", onVaultChanged));
 
     this.app.workspace.onLayoutReady(() => {
       this.decorateExplorer();
@@ -452,10 +460,6 @@ export default class KantanPagesPlugin extends Plugin {
         if (!this.peekLeaf?.view?.containerEl?.isConnected) this.closePeek();
       }),
     );
-    const redecorate = debounce(() => this.decorateExplorer(), 250, true);
-    this.registerEvent(this.app.vault.on("create", () => redecorate()));
-    this.registerEvent(this.app.vault.on("delete", () => redecorate()));
-    this.registerEvent(this.app.vault.on("rename", () => redecorate()));
     this.registerEvent(this.app.workspace.on("layout-change", () => redecorate()));
     // Folders are expanded lazily, so new rows appear without any vault event.
     this.app.workspace.onLayoutReady(() => {
@@ -526,6 +530,7 @@ export default class KantanPagesPlugin extends Plugin {
     this.data.order = next.order;
     this.data.icons = next.icons;
     await this.saveData(this.data);
+    this.invalidateTree();
     this.refreshTree();
   }
 
@@ -561,6 +566,7 @@ export default class KantanPagesPlugin extends Plugin {
     if (trimmed === "") delete this.data.icons[path];
     else this.data.icons[path] = trimmed;
     await this.saveData(this.data);
+    this.invalidateTree();
     this.refreshTree();
   }
 
@@ -651,6 +657,7 @@ export default class KantanPagesPlugin extends Plugin {
       this.data.order = next.order;
       this.data.icons = next.icons;
       await this.saveData(this.data);
+      this.invalidateTree();
       this.refreshBlocks();
       new Notice(`ページにしました: ${pageAddress(target)}`);
       return true;
@@ -717,6 +724,7 @@ export default class KantanPagesPlugin extends Plugin {
       this.data.order = next.order;
       this.data.icons = next.icons;
       await this.saveData(this.data);
+      this.invalidateTree();
       this.refreshBlocks();
       new Notice(`名前を変更しました: ${pageAddress(plan.pageTo)}`);
       return true;
@@ -753,6 +761,7 @@ export default class KantanPagesPlugin extends Plugin {
       this.data.order = next.order;
       this.data.icons = next.icons;
       await this.saveData(this.data);
+      this.invalidateTree();
       this.refreshBlocks();
       new Notice(`削除しました（ゴミ箱）: ${pageAddress(folder)}`);
       return true;
@@ -799,6 +808,8 @@ export default class KantanPagesPlugin extends Plugin {
   private async saveOrder(folder: string, order: string[]): Promise<void> {
     this.data.order[folder] = order;
     await this.saveData(this.data);
+    this.invalidateTree();
+    this.refreshTree();
   }
 
   /** Other pages this page can move under (its current parent excluded). */
@@ -874,6 +885,7 @@ export default class KantanPagesPlugin extends Plugin {
       this.data.order = next.order;
       this.data.icons = next.icons;
       await this.saveData(this.data);
+      this.invalidateTree();
       this.refreshBlocks();
       new Notice(`移動しました: ${pageAddress(plan.pageTo)}`);
       return true;
@@ -955,7 +967,13 @@ export default class KantanPagesPlugin extends Plugin {
 
   /** Top-level rows of the sidebar page tree. */
   treeRoots(): TreeNode[] {
-    return this.buildTreeChildren("");
+    if (!this.treeCache) this.treeCache = this.buildTreeChildren("");
+    return this.treeCache;
+  }
+
+  /** Drops the cached tree after the vault layout, order, or icons change. */
+  private invalidateTree(): void {
+    this.treeCache = null;
   }
 
   private buildTreeChildren(folder: string): TreeNode[] {
@@ -1161,12 +1179,14 @@ export default class KantanPagesPlugin extends Plugin {
 
     container.createDiv({ cls: "kantan-pages-children-title", text: "子ページ" });
     const list = container.createDiv({ cls: "kantan-pages-children" });
+    const indexByPath = new Map<string, number>();
+    children.forEach((child, index) => indexByPath.set(child.path, index));
 
     const drawChildren = (filterText: string) => {
       list.empty();
       const shown = filterChildren(children, filterText);
       for (const child of shown) {
-        const index = children.indexOf(child);
+        const index = indexByPath.get(child.path) ?? -1;
         this.renderChild({
           list,
           child,
@@ -1778,7 +1798,9 @@ class PageSwitcherModal extends Modal {
   private readonly pages: KantanPagesPlugin;
   private readonly title: string;
   private readonly onPick?: (path: string) => void;
+  private pagesIndex: Array<{ path: string; lower: string; label: string; icon: string | null }> = [];
   private rows: Array<{ path: string; label: string; icon: string | null }> = [];
+  private rowEls: HTMLElement[] = [];
   private selected = 0;
   private listEl!: HTMLElement;
 
@@ -1798,6 +1820,17 @@ class PageSwitcherModal extends Modal {
       attr: { placeholder: "ページ名またはパス（例: タスク）", "aria-label": "ページを検索" },
     });
     this.listEl = contentEl.createDiv({ cls: "kantan-pages-children kantan-pages-switcher" });
+    // Sort once: the list is pre-sorted and only filtered while typing.
+    this.pagesIndex = this.app.vault
+      .getFiles()
+      .filter((file) => isPageFile(file.path))
+      .sort((left, right) => left.path.localeCompare(right.path, "ja"))
+      .map((file) => ({
+        path: file.path,
+        lower: file.path.toLowerCase(),
+        label: pageAddress(file.path),
+        icon: this.pages.iconOf(file.path),
+      }));
     input.addEventListener("input", () => {
       this.selected = 0;
       this.render(input.value);
@@ -1809,17 +1842,9 @@ class PageSwitcherModal extends Modal {
 
   private render(query: string): void {
     this.listEl.empty();
-    const text = query.trim().toLowerCase();
-    const matched = this.app.vault
-      .getFiles()
-      .filter((file) => isPageFile(file.path) && (text === "" || file.path.toLowerCase().includes(text)))
-      .sort((left, right) => left.path.localeCompare(right.path, "ja"));
-    const capped = matched.slice(0, 60);
-    this.rows = capped.map((file) => ({
-      path: file.path,
-      label: pageAddress(file.path),
-      icon: this.pages.iconOf(file.path),
-    }));
+    this.rowEls = [];
+    const { shown, total } = matchPageRows(this.pagesIndex, query);
+    this.rows = shown;
     if (this.selected >= this.rows.length) this.selected = 0;
     this.rows.forEach((row, index) => {
       const el = this.listEl.createDiv({
@@ -1830,14 +1855,15 @@ class PageSwitcherModal extends Modal {
       else setIcon(el.createSpan({ cls: "kantan-pages-icon" }), row.path.toLowerCase().endsWith(".html") ? "globe" : "file-text");
       el.createSpan({ text: row.label });
       el.addEventListener("click", () => this.openFile(row.path));
+      this.rowEls.push(el);
     });
     if (this.rows.length === 0) {
       this.listEl.createDiv({ cls: "kantan-pages-empty", text: "見つかりません。" });
     }
-    if (matched.length > capped.length) {
+    if (total > shown.length) {
       this.listEl.createDiv({
         cls: "kantan-pages-empty",
-        text: `ほかに ${matched.length - capped.length} 件あります。絞り込んでください。`,
+        text: `ほかに ${total - shown.length} 件あります。絞り込んでください。`,
       });
     }
   }
@@ -1848,8 +1874,9 @@ class PageSwitcherModal extends Modal {
       if (this.rows.length === 0) return;
       const delta = event.key === "ArrowDown" ? 1 : -1;
       this.selected = (this.selected + delta + this.rows.length) % this.rows.length;
-      const input = this.listEl.parentElement?.querySelector("input");
-      this.render(input?.value ?? "");
+      // Move the highlight without rebuilding the rows.
+      this.rowEls.forEach((el, index) => el.toggleClass("is-selected", index === this.selected));
+      this.rowEls[this.selected]?.scrollIntoView({ block: "nearest" });
     } else if (event.key === "Enter") {
       event.preventDefault();
       const row = this.rows[this.selected];
@@ -1872,6 +1899,8 @@ class PageTreeView extends ItemView {
   private readonly pages: KantanPagesPlugin;
   private query = "";
   private listEl: HTMLElement | null = null;
+  private readonly rowByPath = new Map<string, HTMLElement>();
+  private activePath: string | null = null;
 
   constructor(leaf: WorkspaceLeaf, pages: KantanPagesPlugin) {
     super(leaf);
@@ -1926,32 +1955,42 @@ class PageTreeView extends ItemView {
     const list = this.listEl;
     if (!list) return;
     list.empty();
+    this.rowByPath.clear();
     const query = this.query.trim().toLowerCase();
     const roots = this.pages.treeRoots();
-    const shown = query === "" ? roots : roots.filter((node) => this.matches(node, query));
+    const shown = query === "" ? roots : this.filterTree(roots, query);
+    const active = this.app.workspace.getActiveFile()?.path ?? null;
+    this.activePath = active;
     if (shown.length === 0) {
       list.createDiv({ cls: "kantan-pages-empty", text: query === "" ? "ページがありません。" : "見つかりません。" });
       return;
     }
-    const active = this.app.workspace.getActiveFile()?.path ?? null;
     for (const node of shown) this.renderNode(list, node, 0, query, active);
   }
 
   updateActive(activePath: string | null): void {
     if (!this.listEl) return;
-    for (const row of Array.from(this.listEl.querySelectorAll<HTMLElement>(".kantan-pages-tree-row"))) {
-      row.toggleClass("is-active", row.dataset.path === activePath);
-    }
+    if (this.activePath === activePath) return;
+    if (this.activePath) this.rowByPath.get(this.activePath)?.removeClass("is-active");
+    if (activePath) this.rowByPath.get(activePath)?.addClass("is-active");
+    this.activePath = activePath;
   }
 
-  private matches(node: TreeNode, query: string): boolean {
-    const self = node.name.toLowerCase().includes(query) || node.path.toLowerCase().includes(query);
-    return self || node.children.some((child) => this.matches(child, query));
+  /** Filters the tree once, keeping only matching rows and their ancestors. */
+  private filterTree(nodes: TreeNode[], query: string): TreeNode[] {
+    const result: TreeNode[] = [];
+    for (const node of nodes) {
+      const children = this.filterTree(node.children, query);
+      const self = node.name.toLowerCase().includes(query) || node.path.toLowerCase().includes(query);
+      if (self || children.length > 0) result.push({ ...node, children });
+    }
+    return result;
   }
 
   private renderNode(list: HTMLElement, node: TreeNode, depth: number, query: string, active: string | null): void {
     const row = list.createDiv({ cls: "kantan-pages-tree-row" });
     row.dataset.path = node.path;
+    this.rowByPath.set(node.path, row);
     row.style.setProperty("--kantan-depth", String(depth));
     if (node.path === active) row.addClass("is-active");
     if (node.kind === "folder" && !node.hasPage) row.addClass("is-unpaged");
@@ -1984,8 +2023,7 @@ class PageTreeView extends ItemView {
       else void this.pages.openByPath(node.path);
     });
     if (hasChildren && !collapsed) {
-      const children = query === "" ? node.children : node.children.filter((child) => this.matches(child, query));
-      for (const child of children) this.renderNode(list, child, depth + 1, query, active);
+      for (const child of node.children) this.renderNode(list, child, depth + 1, query, active);
     }
   }
 }

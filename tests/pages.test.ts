@@ -14,6 +14,7 @@ import {
   isPageFile,
   pageAddress,
   filterChildren,
+  matchPageRows,
   iconFor,
   pageFolderOf,
   pathCandidates,
@@ -521,4 +522,18 @@ test("a link target drops .md but keeps other extensions", () => {
   assert.equal(linkTargetFor("メモ.md"), "メモ");
   assert.equal(linkTargetFor("A/資料.html"), "A/資料.html");
   assert.equal(linkTargetFor("A/B.MD"), "A/B");
+});
+
+test("page search filters the pre-sorted rows and caps the list", () => {
+  const rows = [
+    { path: "A/タスク.md", lower: "a/タスク.md" },
+    { path: "A/タスク2.md", lower: "a/タスク2.md" },
+    { path: "B/資料.md", lower: "b/資料.md" },
+  ];
+  assert.deepEqual(matchPageRows(rows, "タスク").shown.map((row) => row.path), ["A/タスク.md", "A/タスク2.md"]);
+  assert.equal(matchPageRows(rows, "タスク").total, 2);
+  assert.deepEqual(matchPageRows(rows, "  タスク  ").shown.map((row) => row.path), ["A/タスク.md", "A/タスク2.md"]);
+  assert.deepEqual(matchPageRows(rows, "").shown.map((row) => row.path), rows.map((row) => row.path));
+  assert.equal(matchPageRows(rows, "存在しない").total, 0);
+  assert.deepEqual(matchPageRows(rows, "", 1).shown.map((row) => row.path), ["A/タスク.md"]);
 });
