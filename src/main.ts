@@ -514,6 +514,11 @@ export default class KantanPagesPlugin extends Plugin {
     return folderOf(path);
   }
 
+  /** A new top-level page, from the "新しいページ" button in the tree. */
+  promptNewPage(): void {
+    this.promptFolderPage("");
+  }
+
   private promptFolderPage(parentFolder: string): void {
     new NameModal(this.app, "フォルダページを作成", "例: プロジェクトA", (name) => {
       void this.createFolderPage(parentFolder, name);
@@ -822,25 +827,25 @@ export default class KantanPagesPlugin extends Plugin {
     }).open();
   }
 
-  /** Opens (or reveals) the page tree in the right sidebar. */
+  /** Opens (or reveals) the page tree in the left sidebar, where Notion keeps its tree. */
   async openTree(): Promise<void> {
     const workspace = this.app.workspace;
-    const rightEl = (workspace.rightSplit as { containerEl?: HTMLElement }).containerEl;
+    const leftEl = (workspace.leftSplit as { containerEl?: HTMLElement }).containerEl;
     const existing = workspace.getLeavesOfType(TREE_VIEW_TYPE);
     for (const leaf of existing) {
-      if (rightEl?.contains(leaf.view.containerEl)) {
+      if (leftEl?.contains(leaf.view.containerEl)) {
         await workspace.revealLeaf(leaf);
         return;
       }
-      // A tree that ended up in the left sidebar is moved to the right one.
+      // A tree that ended up in the right sidebar is moved to the left one.
       leaf.detach();
     }
     if (typeof workspace.ensureSideLeaf === "function") {
-      const leaf = await workspace.ensureSideLeaf(TREE_VIEW_TYPE, "right", { active: true, reveal: true });
+      const leaf = await workspace.ensureSideLeaf(TREE_VIEW_TYPE, "left", { active: true, reveal: true });
       await workspace.revealLeaf(leaf);
       return;
     }
-    const leaf = workspace.getRightLeaf(true);
+    const leaf = workspace.getLeftLeaf(true);
     if (!leaf) {
       new Notice("サイドバーを開けませんでした。");
       return;
@@ -1710,6 +1715,14 @@ class PageTreeView extends ItemView {
     });
     this.listEl = contentEl.createDiv({ cls: "kantan-pages-tree-list" });
     this.renderList();
+    const footer = contentEl.createDiv({ cls: "kantan-pages-tree-footer" });
+    const newButton = footer.createEl("button", {
+      cls: "kantan-pages-tree-new",
+      attr: { type: "button" },
+    });
+    setIcon(newButton.createSpan({ cls: "kantan-pages-icon" }), "plus");
+    newButton.createSpan({ text: "新しいページ" });
+    newButton.addEventListener("click", () => this.pages.promptNewPage());
   }
 
   override async onClose(): Promise<void> {
@@ -1798,7 +1811,7 @@ class KantanPagesSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("起動時にページツリーをサイドバーに開く")
-      .setDesc("右サイドバーにページの階層を出します。コマンド「ページツリーをサイドバーに表示」からも開けます。")
+      .setDesc("左サイドバーにページの階層を出します（Notion と同じ位置）。コマンド「ページツリーをサイドバーに表示」からも開けます。")
       .addToggle((toggle) =>
         toggle.setValue(this.pages.openTreeOnStart()).onChange(async (value) => {
           await this.pages.setOpenTreeOnStart(value);
