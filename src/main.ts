@@ -1,6 +1,8 @@
 import {
   App,
+  Component,
   ItemView,
+  MarkdownRenderer,
   MarkdownView,
   Modal,
   Notice,
@@ -128,6 +130,8 @@ interface PagesData {
   icons: Record<string, string>;
   /** Open the page tree in the right sidebar when Obsidian starts. */
   openTreeOnStart?: boolean;
+  /** Open child pages in the right overlay (Notion's side peek) instead of the main view. */
+  peekChildPages?: boolean;
 }
 
 /** One row of the sidebar page tree. */
@@ -169,6 +173,16 @@ export default class KantanPagesPlugin extends Plugin {
   private data: PagesData = { order: {}, pageLayout: "inside", icons: {}, openTreeOnStart: false };
   private readonly treeViews = new Set<PageTreeView>();
   private readonly collapsedFolders = new Set<string>();
+  private peekEl: HTMLElement | null = null;
+  private peekBody: HTMLElement | null = null;
+  private peekTitleEl: HTMLElement | null = null;
+  private peekAddressEl: HTMLElement | null = null;
+  private peekEmojiEl: HTMLElement | null = null;
+  private peekBack: HTMLElement | null = null;
+  private peekComponent: Component | null = null;
+  private peekStack: string[] = [];
+  private peekKeyHandler: ((event: KeyboardEvent) => void) | null = null;
+  private peekTimer: number | null = null;
 
   override async onload(): Promise<void> {
     const saved = (await this.loadData()) as Partial<PagesData> | null;
@@ -177,6 +191,7 @@ export default class KantanPagesPlugin extends Plugin {
       pageLayout: saved?.pageLayout === "sibling" ? "sibling" : "inside",
       icons: saved?.icons ?? {},
       openTreeOnStart: saved?.openTreeOnStart === true,
+      peekChildPages: saved?.peekChildPages !== false,
     };
     this.registerObsidianProtocolHandler("kantan-pages", (params) => {
       const target = params.path ?? params.page ?? "";
@@ -348,6 +363,18 @@ export default class KantanPagesPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "open-page-side-peek",
+      name: "このページを右のオーバーレイで開く（サイドピーク）",
+      checkCallback: (checking) => {
+        const file = this.activePageFile();
+        if (!file) return false;
+        if (checking) return true;
+        void this.openPeek(file.path);
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: "insert-page-link",
       name: "選択テキストにページのリンクを挿入",
       checkCallback: (checking) => {
@@ -392,6 +419,26 @@ export default class KantanPagesPlugin extends Plugin {
     });
     this.registerEvent(this.app.workspace.on("file-open", () => this.highlightTree()));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.highlightTree()));
+    this.registerEvent(
+      this.app.vault.on("modify", (file) => {
+        if (this.peekStack[this.peekStack.length - 1] === file.path) this.schedulePeekRender();
+      }),
+    );
+    this.registerEvent(
+      this.app.vault.on("delete", (file) => {
+        if (this.peekStack.includes(file.path)) this.closePeek();
+      }),
+    );
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        const current = this.peekStack[this.peekStack.length - 1];
+        if (current === oldPath) {
+          this.peekStack[this.peekStack.length - 1] = file.path;
+          this.schedulePeekRender();
+        }
+      }),
+    );
+    this.registerDomEvent(window, "resize", () => this.positionPeek());
     const redecorate = debounce(() => this.decorateExplorer(), 250, true);
     this.registerEvent(this.app.vault.on("create", () => redecorate()));
     this.registerEvent(this.app.vault.on("delete", () => redecorate()));
@@ -405,6 +452,10 @@ export default class KantanPagesPlugin extends Plugin {
       observer.observe(container, { childList: true, subtree: true });
       this.register(() => observer.disconnect());
     });
+  }
+
+  override onunload(): void {
+    this.closePeek();
   }
 
   /** Opens the folder's own page when the folder row is clicked. */
@@ -476,6 +527,15 @@ export default class KantanPagesPlugin extends Plugin {
 
   openTreeOnStart(): boolean {
     return this.data.openTreeOnStart === true;
+  }
+
+  peekChildPages(): boolean {
+    return this.data.peekChildPages !== false;
+  }
+
+  async setPeekChildPages(value: boolean): Promise<void> {
+    this.data.peekChildPages = value;
+    await this.saveData(this.data);
   }
 
   async setOpenTreeOnStart(value: boolean): Promise<void> {
@@ -1191,20 +1251,24 @@ export default class KantanPagesPlugin extends Plugin {
       void this.moveChild(folder, child.path, 1, container, sourcePath);
     });
 
-    const open = () => {
+    const open = (peek: boolean) => {
       if (child.kind === "folder" && !child.hasPage) {
         // A folder without a page: offer to make one from the folder name.
         this.promptFolderPage(folderOf(`${child.path}/x`));
         return;
       }
-      void this.openPath(child.path);
+      if (peek && this.peekChildPages()) void this.openPeek(child.path);
+      else void this.openPath(child.path);
     };
-    row.addEventListener("click", open);
+    row.title = "Option+クリック（Mac）で右のオーバーレイに開く";
+    row.addEventListener("click", (event) => {
+      open(event.altKey || event.metaKey || event.ctrlKey);
+    });
     row.addEventListener("keydown", (event) => {
       if (event.target !== row) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        open();
+        open(event.altKey || event.metaKey || event.ctrlKey);
       }
     });
   }
@@ -1246,6 +1310,159 @@ export default class KantanPagesPlugin extends Plugin {
       return;
     }
     new Notice(`見つかりません: ${path}`);
+  }
+
+  /**
+   * Notion's side peek: show a page in a panel that floats over the right side
+   * of the workspace, so the page behind it stays open.
+   */
+  async openPeek(path: string, push = true): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      new Notice(`見つかりません: ${path}`);
+      return;
+    }
+    if (!path.toLowerCase().endsWith(".md")) {
+      // HTML pages cannot be rendered by the markdown renderer; open them in the main view.
+      await this.openPath(path);
+      this.closePeek();
+      return;
+    }
+    if (push) {
+      if (this.peekStack[this.peekStack.length - 1] !== path) this.peekStack.push(path);
+    } else {
+      this.peekStack = [path];
+    }
+    this.ensurePeek();
+    await this.renderPeek();
+  }
+
+  closePeek(): void {
+    if (this.peekTimer !== null) {
+      window.clearTimeout(this.peekTimer);
+      this.peekTimer = null;
+    }
+    this.peekComponent?.unload();
+    this.peekComponent = null;
+    this.peekEl?.remove();
+    this.peekEl = null;
+    this.peekBody = null;
+    this.peekTitleEl = null;
+    this.peekAddressEl = null;
+    this.peekEmojiEl = null;
+    this.peekBack = null;
+    this.peekStack = [];
+    if (this.peekKeyHandler) {
+      document.removeEventListener("keydown", this.peekKeyHandler, true);
+      this.peekKeyHandler = null;
+    }
+  }
+
+  private ensurePeek(): void {
+    if (this.peekEl?.isConnected) return;
+    const panel = document.body.createDiv({ cls: "kantan-pages-peek" });
+    this.peekEl = panel;
+    const header = panel.createDiv({ cls: "kantan-pages-peek-header" });
+    const back = header.createEl("button", {
+      cls: "kantan-pages-peek-icon",
+      attr: { type: "button", "aria-label": "戻る" },
+    });
+    setIcon(back, "chevron-left");
+    back.addEventListener("click", () => this.peekBackwards());
+    this.peekBack = back;
+    this.peekEmojiEl = header.createSpan({ cls: "kantan-pages-peek-emoji" });
+    const titles = header.createDiv({ cls: "kantan-pages-peek-titles" });
+    this.peekTitleEl = titles.createDiv({ cls: "kantan-pages-peek-title" });
+    this.peekAddressEl = titles.createDiv({ cls: "kantan-pages-peek-address" });
+    const actions = header.createDiv({ cls: "kantan-pages-peek-actions" });
+    const main = actions.createEl("button", {
+      cls: "kantan-pages-peek-icon",
+      attr: { type: "button", "aria-label": "メインで開く" },
+    });
+    setIcon(main, "maximize-2");
+    main.title = "メインで開く";
+    main.addEventListener("click", () => {
+      const path = this.peekStack[this.peekStack.length - 1];
+      if (!path) return;
+      this.closePeek();
+      void this.openPath(path);
+    });
+    const close = actions.createEl("button", {
+      cls: "kantan-pages-peek-icon",
+      attr: { type: "button", "aria-label": "閉じる" },
+    });
+    setIcon(close, "x");
+    close.addEventListener("click", () => this.closePeek());
+    const body = panel.createDiv({ cls: "kantan-pages-peek-body markdown-rendered" });
+    this.peekBody = body;
+    body.addEventListener("click", (event) => this.onPeekClick(event));
+    this.peekKeyHandler = (event) => {
+      if (event.key === "Escape") this.closePeek();
+    };
+    document.addEventListener("keydown", this.peekKeyHandler, true);
+    this.positionPeek();
+  }
+
+  private positionPeek(): void {
+    if (!this.peekEl) return;
+    const workspace = document.querySelector<HTMLElement>(".workspace");
+    const top = workspace ? Math.max(0, workspace.getBoundingClientRect().top) : 0;
+    this.peekEl.style.top = `${top}px`;
+  }
+
+  private async renderPeek(): Promise<void> {
+    const path = this.peekStack[this.peekStack.length - 1];
+    const body = this.peekBody;
+    if (!path || !body) {
+      this.closePeek();
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      this.closePeek();
+      return;
+    }
+    const icon = this.iconOf(path) ?? (path.toLowerCase().endsWith(".html") ? "🌐" : "📄");
+    this.peekEmojiEl?.setText(icon);
+    this.peekTitleEl?.setText(stemOf(path));
+    this.peekAddressEl?.setText(pageAddress(path));
+    this.peekBack?.toggleClass("is-hidden", this.peekStack.length < 2);
+    body.empty();
+    body.scrollTop = 0;
+    const component = new Component();
+    component.load();
+    this.peekComponent?.unload();
+    this.peekComponent = component;
+    const text = await this.app.vault.cachedRead(file);
+    await MarkdownRenderer.render(this.app, text, body, path, component);
+  }
+
+  private peekBackwards(): void {
+    if (this.peekStack.length < 2) return;
+    this.peekStack.pop();
+    void this.renderPeek();
+  }
+
+  private onPeekClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest("a.internal-link") as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const href = anchor.getAttribute("data-href") ?? anchor.getAttribute("href") ?? "";
+    if (!href || href.startsWith("#")) return;
+    const from = this.peekStack[this.peekStack.length - 1] ?? "";
+    const resolved = this.app.metadataCache.getFirstLinkpathDest(href, from);
+    event.preventDefault();
+    event.stopPropagation();
+    if (resolved) void this.openPeek(resolved.path);
+    else void this.openPeek(href);
+  }
+
+  private schedulePeekRender(): void {
+    if (this.peekTimer !== null) window.clearTimeout(this.peekTimer);
+    this.peekTimer = window.setTimeout(() => {
+      this.peekTimer = null;
+      void this.renderPeek();
+    }, 250);
   }
 
   /** Direct children of one folder, read from the folder node (no vault-wide scan). */
@@ -1782,12 +1999,14 @@ class PageTreeView extends ItemView {
     if (emoji) row.createSpan({ cls: "kantan-pages-emoji", text: emoji });
     else setIcon(row.createSpan({ cls: "kantan-pages-icon" }), node.kind === "folder" ? "folder" : node.kind === "html" ? "globe" : "file-text");
     row.createSpan({ cls: "kantan-pages-tree-name", text: node.name });
-    row.addEventListener("click", () => {
+    row.addEventListener("click", (event) => {
       if (node.kind === "folder" && !node.hasPage) {
         this.pages.toggleTreeFolder(node.folderPath);
         return;
       }
-      void this.pages.openByPath(node.path);
+      const peek = event.altKey || event.metaKey || event.ctrlKey;
+      if (peek && this.pages.peekChildPages()) void this.pages.openPeek(node.path);
+      else void this.pages.openByPath(node.path);
     });
     if (hasChildren && !collapsed) {
       const children = query === "" ? node.children : node.children.filter((child) => this.matches(child, query));
@@ -1815,6 +2034,15 @@ class KantanPagesSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(this.pages.openTreeOnStart()).onChange(async (value) => {
           await this.pages.setOpenTreeOnStart(value);
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Option+クリックで右のオーバーレイに開く（サイドピーク）")
+      .setDesc("Notion と同じく、ページを Option+クリック（Mac）／Alt+クリックで、メインを残したまま右に表示します。通常のクリックはメインで開きます。")
+      .addToggle((toggle) =>
+        toggle.setValue(this.pages.peekChildPages()).onChange(async (value) => {
+          await this.pages.setPeekChildPages(value);
         }),
       );
 
