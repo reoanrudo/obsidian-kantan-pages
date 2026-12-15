@@ -824,17 +824,29 @@ export default class KantanPagesPlugin extends Plugin {
 
   /** Opens (or reveals) the page tree in the right sidebar. */
   async openTree(): Promise<void> {
-    const existing = this.app.workspace.getLeavesOfType(TREE_VIEW_TYPE);
-    let leaf: WorkspaceLeaf | null = existing[0] ?? null;
-    if (!leaf) {
-      leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getRightLeaf(true);
-      if (!leaf) {
-        new Notice("サイドバーを開けませんでした。");
+    const workspace = this.app.workspace;
+    const rightEl = (workspace.rightSplit as { containerEl?: HTMLElement }).containerEl;
+    const existing = workspace.getLeavesOfType(TREE_VIEW_TYPE);
+    for (const leaf of existing) {
+      if (rightEl?.contains(leaf.view.containerEl)) {
+        await workspace.revealLeaf(leaf);
         return;
       }
+      // A tree that ended up in the left sidebar is moved to the right one.
+      leaf.detach();
+    }
+    if (typeof workspace.ensureSideLeaf === "function") {
+      const leaf = await workspace.ensureSideLeaf(TREE_VIEW_TYPE, "right", { active: true, reveal: true });
+      await workspace.revealLeaf(leaf);
+      return;
+    }
+    const leaf = workspace.getRightLeaf(true);
+    if (!leaf) {
+      new Notice("サイドバーを開けませんでした。");
+      return;
     }
     await leaf.setViewState({ type: TREE_VIEW_TYPE, active: true });
-    this.app.workspace.revealLeaf(leaf);
+    await workspace.revealLeaf(leaf);
   }
 
   registerTreeView(view: PageTreeView): void {
