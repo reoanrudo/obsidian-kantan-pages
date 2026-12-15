@@ -27,9 +27,11 @@ import {
   isPageFile,
   linkTargetFor,
   matchPageRows,
+  noteMovePlan,
   noteTemplate,
   filterChildren,
   applyOrder,
+  reorderChildren,
   moveInChildren,
   moveTargetPages,
   pageAddress,
@@ -146,6 +148,8 @@ interface TreeNode {
 }
 
 const TREE_VIEW_TYPE = "kantan-pages-tree";
+
+type TreeDropMode = "before" | "after" | "inside";
 
 /** Everything one page block shows, plus a signature for change detection. */
 interface BlockModel {
@@ -598,7 +602,7 @@ export default class KantanPagesPlugin extends Plugin {
     this.promptFolderPage("");
   }
 
-  private promptFolderPage(parentFolder: string): void {
+  promptFolderPage(parentFolder: string): void {
     new NameModal(this.app, "フォルダページを作成", "例: プロジェクトA", (name) => {
       void this.createFolderPage(parentFolder, name);
     }).open();
@@ -805,11 +809,92 @@ export default class KantanPagesPlugin extends Plugin {
     }
   }
 
-  private async saveOrder(folder: string, order: string[]): Promise<void> {
+  private async saveOrder(folder: string, order: string[], refreshBlocks = false): Promise<void> {
     this.data.order[folder] = order;
     await this.saveData(this.data);
     this.invalidateTree();
-    this.refreshTree();
+    if (refreshBlocks) this.refreshBlocks();
+    else this.refreshTree();
+  }
+
+  /** The folder a tree row lives in. */
+  treeNodeParentFolder(node: TreeNode): string {
+    return folderOf(node.kind === "folder" ? node.folderPath : node.path);
+  }
+
+  /** True when a tree row may be dropped inside the target folder. */
+  canDropIntoFolder(dragged: TreeNode, targetFolder: string): boolean {
+    if (targetFolder === "" || !this.exists(targetFolder)) return false;
+    if (targetFolder === this.treeNodeParentFolder(dragged)) return false;
+    if (dragged.kind === "folder") {
+      const source = dragged.folderPath;
+      if (targetFolder === source || targetFolder.startsWith(source + "/")) return false;
+    }
+    return true;
+  }
+
+  /** Moves a plain note or HTML page under another folder. */
+  private async moveNote(path: string, targetFolder: string): Promise<boolean> {
+    const plan = noteMovePlan(path, targetFolder, (target) => this.exists(target));
+    if (!plan) {
+      new Notice("その場所には移動できません。");
+      return false;
+    }
+    if (plan.parentTo !== "") {
+      const destination = this.app.vault.getAbstractFileByPath(plan.parentTo);
+      if (!(destination instanceof TFolder)) {
+        new Notice(`移動先のフォルダが見つかりません: ${plan.parentTo}`);
+        return false;
+      }
+    }
+    if (this.exists(plan.to)) {
+      new Notice(`すでにあります: ${plan.to}`);
+      return false;
+    }
+    try {
+      const file = this.app.vault.getAbstractFileByPath(plan.from);
+      if (!(file instanceof TFile)) throw new Error(`ファイルが見つかりません: ${plan.from}`);
+      await this.app.fileManager.renameFile(file, plan.to);
+      const next = remapStore({ order: this.data.order, icons: this.data.icons }, [
+        { from: plan.from, to: plan.to },
+      ]);
+      const oldList = next.order[plan.parentFrom];
+      if (oldList) {
+        const kept = oldList.filter((item) => item !== plan.to);
+        if (kept.length > 0) next.order[plan.parentFrom] = kept;
+        else delete next.order[plan.parentFrom];
+      }
+      const newList = next.order[plan.parentTo];
+      if (newList && !newList.includes(plan.to)) newList.push(plan.to);
+      this.data.order = next.order;
+      this.data.icons = next.icons;
+      await this.saveData(this.data);
+      this.invalidateTree();
+      this.refreshBlocks();
+      new Notice(`移動しました: ${pageAddress(plan.to)}`);
+      return true;
+    } catch (error) {
+      new Notice(`移動できませんでした: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /** Applies a drag-and-drop move from the page tree. */
+  async dropTreeNode(dragged: TreeNode, target: TreeNode, mode: TreeDropMode): Promise<boolean> {
+    if (dragged.path === target.path) return false;
+    if (mode === "inside") {
+      if (target.kind !== "folder" || !this.canDropIntoFolder(dragged, target.folderPath)) return false;
+      if (dragged.kind === "folder") return this.movePage(dragged.path, target.folderPath);
+      return this.moveNote(dragged.path, target.folderPath);
+    }
+    const parent = this.treeNodeParentFolder(dragged);
+    if (parent !== this.treeNodeParentFolder(target)) return false;
+    const exists = (candidate: string) => this.exists(candidate);
+    const children = childrenOf(parent, this.childEntries(parent), exists);
+    const next = reorderChildren(children, this.savedOrder(parent), dragged.path, target.path, mode);
+    if (!next) return false;
+    await this.saveOrder(parent, next, true);
+    return true;
   }
 
   /** Other pages this page can move under (its current parent excluded). */
@@ -1900,7 +1985,15 @@ class PageTreeView extends ItemView {
   private query = "";
   private listEl: HTMLElement | null = null;
   private readonly rowByPath = new Map<string, HTMLElement>();
+  private readonly nodeByPath = new Map<string, TreeNode>();
   private activePath: string | null = null;
+  private hoverActionsEl: HTMLElement | null = null;
+  private addButton: HTMLButtonElement | null = null;
+  private moreButton: HTMLButtonElement | null = null;
+  private hoveredPath: string | null = null;
+  private draggingPath: string | null = null;
+  private dropTargetPath: string | null = null;
+  private dropMode: TreeDropMode | null = null;
 
   constructor(leaf: WorkspaceLeaf, pages: KantanPagesPlugin) {
     super(leaf);
@@ -1935,6 +2028,27 @@ class PageTreeView extends ItemView {
       this.renderList();
     });
     this.listEl = contentEl.createDiv({ cls: "kantan-pages-tree-list" });
+    // One hover toolbar is moved between rows, so rows stay light.
+    const actions = contentEl.createDiv({ cls: "kantan-pages-tree-actions" });
+    this.hoverActionsEl = actions;
+    this.addButton = actions.createEl("button", {
+      cls: "kantan-pages-tree-action",
+      text: "+",
+      attr: { type: "button", "data-kantan-action": "add", "aria-label": "子ページを作成", title: "子ページを作成" },
+    });
+    this.moreButton = actions.createEl("button", {
+      cls: "kantan-pages-tree-action",
+      text: "⋯",
+      attr: { type: "button", "data-kantan-action": "more", "aria-label": "ページのメニュー", title: "ページのメニュー" },
+    });
+    // One delegated listener set for every row (no per-row listeners).
+    this.listEl.addEventListener("click", (event) => this.onListClick(event));
+    this.listEl.addEventListener("pointerover", (event) => this.onPointerOver(event));
+    this.listEl.addEventListener("dragstart", (event) => this.onDragStart(event));
+    this.listEl.addEventListener("dragover", (event) => this.onDragOver(event));
+    this.listEl.addEventListener("dragleave", (event) => this.onDragLeave(event));
+    this.listEl.addEventListener("drop", (event) => this.onDrop(event));
+    this.listEl.addEventListener("dragend", () => this.clearDragState());
     this.renderList();
     const footer = contentEl.createDiv({ cls: "kantan-pages-tree-footer" });
     const newButton = footer.createEl("button", {
@@ -1956,16 +2070,26 @@ class PageTreeView extends ItemView {
     if (!list) return;
     list.empty();
     this.rowByPath.clear();
+    this.nodeByPath.clear();
+    this.dropTargetPath = null;
+    this.dropMode = null;
     const query = this.query.trim().toLowerCase();
     const roots = this.pages.treeRoots();
     const shown = query === "" ? roots : this.filterTree(roots, query);
     const active = this.app.workspace.getActiveFile()?.path ?? null;
     this.activePath = active;
     if (shown.length === 0) {
+      this.hoveredPath = null;
       list.createDiv({ cls: "kantan-pages-empty", text: query === "" ? "ページがありません。" : "見つかりません。" });
       return;
     }
     for (const node of shown) this.renderNode(list, node, 0, query, active);
+    if (this.hoveredPath) {
+      const row = this.rowByPath.get(this.hoveredPath);
+      const node = this.nodeByPath.get(this.hoveredPath);
+      if (row && node) this.attachActions(row, node);
+      else this.hoveredPath = null;
+    }
   }
 
   updateActive(activePath: string | null): void {
@@ -1991,6 +2115,7 @@ class PageTreeView extends ItemView {
     const row = list.createDiv({ cls: "kantan-pages-tree-row" });
     row.dataset.path = node.path;
     this.rowByPath.set(node.path, row);
+    this.nodeByPath.set(node.path, node);
     row.style.setProperty("--kantan-depth", String(depth));
     if (node.path === active) row.addClass("is-active");
     if (node.kind === "folder" && !node.hasPage) row.addClass("is-unpaged");
@@ -1998,36 +2123,220 @@ class PageTreeView extends ItemView {
     const collapsed = query === "" && node.kind === "folder" && this.pages.isTreeCollapsed(node.folderPath);
     const twist = row.createEl("button", {
       cls: "kantan-pages-tree-twist",
-      attr: { type: "button", "aria-label": hasChildren ? (collapsed ? "展開" : "折りたたむ") : "" },
+      attr: {
+        type: "button",
+        "data-kantan-action": "toggle",
+        "aria-label": hasChildren ? (collapsed ? "展開" : "折りたたむ") : "",
+      },
     });
-    if (hasChildren) {
-      setIcon(twist, collapsed ? "chevron-right" : "chevron-down");
-      twist.addEventListener("click", (event) => {
-        event.stopPropagation();
-        this.pages.toggleTreeFolder(node.folderPath);
-      });
-    } else {
-      twist.addClass("is-empty");
-    }
+    if (hasChildren) setIcon(twist, collapsed ? "chevron-right" : "chevron-down");
+    else twist.addClass("is-empty");
     const emoji = this.pages.iconOf(node.path);
     if (emoji) row.createSpan({ cls: "kantan-pages-emoji", text: emoji });
     else setIcon(row.createSpan({ cls: "kantan-pages-icon" }), node.kind === "folder" ? "folder" : node.kind === "html" ? "globe" : "file-text");
     row.createSpan({ cls: "kantan-pages-tree-name", text: node.name });
-    row.addEventListener("click", (event) => {
-      if (node.kind === "folder" && !node.hasPage) {
-        this.pages.toggleTreeFolder(node.folderPath);
-        return;
-      }
-      const peek = event.altKey || event.metaKey || event.ctrlKey;
-      if (peek && this.pages.peekChildPages()) void this.pages.openPeek(node.path);
-      else void this.pages.openByPath(node.path);
-    });
+    const draggable = node.kind !== "folder" || node.hasPage;
+    if (draggable) {
+      row.draggable = true;
+      row.addClass("is-draggable");
+      row.title = "ドラッグで並び替え・移動／Option+クリックで右のオーバーレイ";
+    } else {
+      row.title = "クリックで開閉";
+    }
     if (hasChildren && !collapsed) {
       for (const child of node.children) this.renderNode(list, child, depth + 1, query, active);
     }
   }
-}
 
+  private attachActions(row: HTMLElement, node: TreeNode): void {
+    const actions = this.hoverActionsEl;
+    if (!actions) return;
+    if (actions.parentElement !== row) row.appendChild(actions);
+    this.hoveredPath = node.path;
+    const canAdd = node.kind === "folder";
+    const canMore = node.kind !== "folder" || node.hasPage;
+    if (this.addButton) {
+      this.addButton.hidden = !canAdd;
+      this.addButton.setAttribute("aria-label", node.name + " に子ページを作成");
+    }
+    if (this.moreButton) {
+      this.moreButton.hidden = !canMore;
+      this.moreButton.setAttribute("aria-label", node.name + " のメニュー");
+    }
+  }
+
+  private onPointerOver(event: Event): void {
+    const target = event.target as HTMLElement | null;
+    const row = target?.closest<HTMLElement>(".kantan-pages-tree-row");
+    if (!row || !this.listEl?.contains(row)) return;
+    const node = this.nodeByPath.get(row.dataset.path ?? "");
+    if (!node) return;
+    if (this.hoveredPath === node.path && this.hoverActionsEl?.parentElement === row) return;
+    this.attachActions(row, node);
+  }
+
+  private onListClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    const row = target.closest<HTMLElement>(".kantan-pages-tree-row");
+    if (!row || !this.listEl?.contains(row)) return;
+    const node = this.nodeByPath.get(row.dataset.path ?? "");
+    if (!node) return;
+    const actionEl = target.closest<HTMLElement>("[data-kantan-action]");
+    const action = actionEl?.dataset.kantanAction;
+    if (action === "toggle") {
+      event.stopPropagation();
+      if (node.kind === "folder" && node.children.length > 0) this.pages.toggleTreeFolder(node.folderPath);
+      return;
+    }
+    if (action === "add") {
+      event.stopPropagation();
+      if (node.kind === "folder") this.pages.promptFolderPage(node.folderPath);
+      return;
+    }
+    if (action === "more") {
+      event.stopPropagation();
+      if (node.kind !== "folder" || node.hasPage) void this.pages.openPageInfo(node.path);
+      return;
+    }
+    if (target.closest(".kantan-pages-tree-actions")) return;
+    if (node.kind === "folder" && !node.hasPage) {
+      this.pages.toggleTreeFolder(node.folderPath);
+      return;
+    }
+    const peek = event.altKey || event.metaKey || event.ctrlKey;
+    if (peek && this.pages.peekChildPages()) void this.pages.openPeek(node.path);
+    else void this.pages.openByPath(node.path);
+  }
+
+  private nodeHit(event: Event): { node: TreeNode; row: HTMLElement } | null {
+    const target = event.target as HTMLElement | null;
+    if (!target) return null;
+    const row = target.closest<HTMLElement>(".kantan-pages-tree-row");
+    if (!row || !this.listEl?.contains(row)) return null;
+    const node = this.nodeByPath.get(row.dataset.path ?? "");
+    return node ? { node, row } : null;
+  }
+
+  private onDragStart(event: DragEvent): void {
+    const hit = this.nodeHit(event);
+    if (!hit || !hit.row.draggable) {
+      event.preventDefault();
+      return;
+    }
+    this.draggingPath = hit.node.path;
+    this.clearDropIndicator();
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", hit.node.path);
+    }
+    window.setTimeout(() => {
+      if (this.draggingPath === hit.node.path) this.rowByPath.get(hit.node.path)?.addClass("is-dragging");
+    }, 0);
+  }
+
+  private onDragOver(event: DragEvent): void {
+    if (!this.draggingPath) return;
+    const dragged = this.nodeByPath.get(this.draggingPath);
+    if (!dragged) return;
+    const hit = this.nodeHit(event);
+    if (!hit) {
+      this.clearDropIndicator();
+      return;
+    }
+    const mode = this.dropModeFor(dragged, hit.node, hit.row, event.clientY);
+    if (!mode) {
+      this.clearDropIndicator();
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    this.setDropIndicator(hit.node.path, mode);
+  }
+
+  private onDragLeave(event: DragEvent): void {
+    const related = event.relatedTarget as Node | null;
+    if (!related || !this.listEl?.contains(related)) this.clearDropIndicator();
+  }
+
+  private onDrop(event: DragEvent): void {
+    if (!this.draggingPath) return;
+    const dragged = this.nodeByPath.get(this.draggingPath);
+    const hit = this.nodeHit(event);
+    if (!dragged || !hit) {
+      this.clearDragState();
+      return;
+    }
+    const mode = this.dropModeFor(dragged, hit.node, hit.row, event.clientY);
+    this.clearDragState();
+    if (!mode) return;
+    event.preventDefault();
+    void this.performDrop(dragged, hit.node, mode);
+  }
+
+  private async performDrop(dragged: TreeNode, target: TreeNode, mode: TreeDropMode): Promise<void> {
+    const moved = await this.pages.dropTreeNode(dragged, target, mode);
+    if (moved && mode === "inside" && target.kind === "folder" && this.pages.isTreeCollapsed(target.folderPath)) {
+      this.pages.toggleTreeFolder(target.folderPath);
+    }
+  }
+
+  private dropModeFor(
+    dragged: TreeNode,
+    target: TreeNode,
+    row: HTMLElement,
+    clientY: number,
+  ): TreeDropMode | null {
+    if (dragged.path === target.path) return null;
+    const sameParent =
+      this.pages.treeNodeParentFolder(dragged) === this.pages.treeNodeParentFolder(target);
+    const sameGroup = (dragged.kind === "folder") === (target.kind === "folder");
+    if (target.kind === "folder") {
+      const canInside = this.pages.canDropIntoFolder(dragged, target.folderPath);
+      if (!sameParent) return canInside ? "inside" : null;
+      const rect = row.getBoundingClientRect();
+      const ratio = (clientY - rect.top) / Math.max(rect.height, 1);
+      if (sameGroup) {
+        if (ratio < 0.25) return "before";
+        if (ratio > 0.75) return "after";
+      }
+      return canInside ? "inside" : null;
+    }
+    if (!sameParent || !sameGroup) return null;
+    const rect = row.getBoundingClientRect();
+    const ratio = (clientY - rect.top) / Math.max(rect.height, 1);
+    return ratio < 0.5 ? "before" : "after";
+  }
+
+  private setDropIndicator(path: string, mode: TreeDropMode): void {
+    if (this.dropTargetPath === path && this.dropMode === mode) return;
+    this.clearDropIndicator();
+    const row = this.rowByPath.get(path);
+    if (!row) return;
+    this.dropTargetPath = path;
+    this.dropMode = mode;
+    row.addClass(mode === "before" ? "is-drop-before" : mode === "after" ? "is-drop-after" : "is-drop-inside");
+  }
+
+  private clearDropIndicator(): void {
+    if (this.dropTargetPath) {
+      const row = this.rowByPath.get(this.dropTargetPath);
+      if (row) {
+        row.removeClass("is-drop-before");
+        row.removeClass("is-drop-after");
+        row.removeClass("is-drop-inside");
+      }
+    }
+    this.dropTargetPath = null;
+    this.dropMode = null;
+  }
+
+  private clearDragState(): void {
+    if (this.draggingPath) this.rowByPath.get(this.draggingPath)?.removeClass("is-dragging");
+    this.draggingPath = null;
+    this.clearDropIndicator();
+  }
+}
 class KantanPagesSettingTab extends PluginSettingTab {
   private readonly pages: KantanPagesPlugin;
 

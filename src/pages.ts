@@ -499,6 +499,55 @@ export function moveInChildren(children: ChildEntry[], order: string[], path: st
   return paths;
 }
 
+/**
+ * Moves one child before/after another inside the same parent, keeping
+ * folders above notes. Returns the new saved order, or null when the move
+ * crosses the folder/note boundary or a path is missing.
+ */
+export function reorderChildren(
+  children: ChildEntry[],
+  order: string[],
+  movedPath: string,
+  targetPath: string,
+  position: "before" | "after",
+): string[] | null {
+  if (movedPath === targetPath) return null;
+  const ordered = applyOrder(children, order.length > 0 ? order : orderFromChildren(children));
+  const moved = ordered.find((child) => child.path === movedPath);
+  const target = ordered.find((child) => child.path === targetPath);
+  if (!moved || !target) return null;
+  if ((moved.kind === "folder") !== (target.kind === "folder")) return null;
+  const paths = ordered.map((child) => child.path).filter((path) => path !== movedPath);
+  const targetIndex = paths.indexOf(targetPath);
+  if (targetIndex < 0) return null;
+  paths.splice(position === "before" ? targetIndex : targetIndex + 1, 0, movedPath);
+  return paths;
+}
+
+/** Where a plain note (not a folder page) goes when moved under a folder. */
+export interface NoteMovePlan {
+  from: string;
+  to: string;
+  parentFrom: string;
+  parentTo: string;
+}
+
+export function noteMovePlan(
+  path: string,
+  targetFolder: string,
+  exists: (path: string) => boolean,
+): NoteMovePlan | null {
+  if (!isPageFile(path) || isFolderPage(path, exists)) return null;
+  const parentFrom = folderOf(path);
+  const parentTo = splitPath(targetFolder).join("/");
+  if (parentTo === parentFrom) return null;
+  if (parentTo !== "" && !exists(parentTo)) return null;
+  const name = splitPath(path).pop() ?? "";
+  const to = parentTo === "" ? name : `${parentTo}/${name}`;
+  if (exists(to)) return null;
+  return { from: path, to, parentFrom, parentTo };
+}
+
 /** Where a page goes when it moves under another parent folder. */
 export interface MovePlan {
   folderFrom: string;

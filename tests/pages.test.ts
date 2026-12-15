@@ -34,6 +34,8 @@ import {
   pageMovePlan,
   pageRenamePlan,
   moveInChildren,
+  reorderChildren,
+  noteMovePlan,
   moveTargetPages,
   parentTargetOf,
   pruneMissing,
@@ -536,4 +538,50 @@ test("page search filters the pre-sorted rows and caps the list", () => {
   assert.deepEqual(matchPageRows(rows, "").shown.map((row) => row.path), rows.map((row) => row.path));
   assert.equal(matchPageRows(rows, "存在しない").total, 0);
   assert.deepEqual(matchPageRows(rows, "", 1).shown.map((row) => row.path), ["A/タスク.md"]);
+});
+
+test("children can be reordered before or after a sibling in the same group", () => {
+  const children = [
+    { name: "A", path: "A/A.md", kind: "folder" as const, hasPage: true },
+    { name: "B", path: "B/B.md", kind: "folder" as const, hasPage: true },
+    { name: "メモ", path: "A/メモ.md", kind: "note" as const, hasPage: false },
+    { name: "資料", path: "A/資料.html", kind: "html" as const, hasPage: false },
+  ];
+  const order = ["A/A.md", "B/B.md", "A/メモ.md", "A/資料.html"];
+  assert.deepEqual(
+    reorderChildren(children, order, "A/メモ.md", "A/資料.html", "after"),
+    ["A/A.md", "B/B.md", "A/資料.html", "A/メモ.md"],
+  );
+  assert.deepEqual(
+    reorderChildren(children, order, "B/B.md", "A/A.md", "before"),
+    ["B/B.md", "A/A.md", "A/メモ.md", "A/資料.html"],
+  );
+  // Folders stay above notes; crossing the boundary or a missing path is rejected.
+  assert.equal(reorderChildren(children, order, "A/メモ.md", "A/A.md", "before"), null);
+  assert.equal(reorderChildren(children, order, "A/メモ.md", "A/メモ.md", "before"), null);
+  assert.equal(reorderChildren(children, order, "A/なし.md", "A/メモ.md", "before"), null);
+});
+
+test("a plain note can move under another folder", () => {
+  const existing = new Set(["A", "B"]);
+  const exists = (path: string) => existing.has(path);
+  assert.deepEqual(noteMovePlan("A/メモ.md", "B", exists), {
+    from: "A/メモ.md",
+    to: "B/メモ.md",
+    parentFrom: "A",
+    parentTo: "B",
+  });
+  assert.deepEqual(noteMovePlan("A/メモ.md", "", exists), {
+    from: "A/メモ.md",
+    to: "メモ.md",
+    parentFrom: "A",
+    parentTo: "",
+  });
+  assert.equal(noteMovePlan("A/メモ.md", "A", exists), null);
+  assert.equal(noteMovePlan("A/メモ.md", "Missing", exists), null);
+  // A folder page is moved as a folder, not as a plain note.
+  assert.equal(noteMovePlan("A/A.md", "B", (path) => path === "A" || path === "B"), null);
+  // A name clash at the destination is rejected.
+  const clash = new Set(["A", "B", "B/メモ.md"]);
+  assert.equal(noteMovePlan("A/メモ.md", "B", (path) => clash.has(path)), null);
 });

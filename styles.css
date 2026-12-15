@@ -310,6 +310,7 @@ button.kantan-pages-child {
 }
 
 .kantan-pages-tree-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -367,9 +368,89 @@ button.kantan-pages-child {
 }
 
 .kantan-pages-tree-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* One hover toolbar is moved into whichever row the pointer is over. */
+.kantan-pages-tree-actions {
+  display: none;
+  margin-left: auto;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.kantan-pages-tree-row:hover > .kantan-pages-tree-actions,
+.kantan-pages-tree-row:focus-within > .kantan-pages-tree-actions {
+  display: flex;
+}
+
+.kantan-pages-tree-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-faint);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.kantan-pages-tree-action:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.kantan-pages-tree-action[hidden] {
+  display: none;
+}
+
+.kantan-pages-tree-twist:focus-visible,
+.kantan-pages-tree-action:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+
+/* Drag reorder / reparent indicators in the page tree. */
+.kantan-pages-tree-row.is-dragging {
+  opacity: 0.45;
+}
+
+.kantan-pages-tree-row.is-drop-before::before,
+.kantan-pages-tree-row.is-drop-after::after {
+  content: "";
+  position: absolute;
+  left: calc(6px + var(--kantan-depth, 0) * 14px);
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--interactive-accent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.kantan-pages-tree-row.is-drop-before::before {
+  top: -1px;
+}
+
+.kantan-pages-tree-row.is-drop-after::after {
+  bottom: -1px;
+}
+
+.kantan-pages-tree-row.is-drop-inside {
+  background: var(--background-modifier-hover);
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
 }
 
 .kantan-pages-tree-footer {
